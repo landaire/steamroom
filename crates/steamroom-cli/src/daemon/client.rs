@@ -129,14 +129,17 @@ impl AttachRenderer {
 }
 
 /// Stream events from a connection and render them as the direct CLI
-/// would. Returns when EndOfStream arrives, when Ctrl-C detaches, or
-/// when the socket closes cleanly.
-pub async fn attach_loop(
-    stream: &mut Stream,
+/// would. Returns when EndOfStream arrives or when Ctrl-C detaches. A job
+/// that did not succeed is `CliError::JobFailed`.
+pub async fn attach_loop<S>(
+    stream: &mut S,
     job_id: JobId,
     quiet: bool,
     no_progress: bool,
-) -> Result<(), CliError> {
+) -> Result<(), CliError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     let mut renderer = AttachRenderer::new(quiet, no_progress);
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
@@ -151,11 +154,9 @@ pub async fn attach_loop(
             }
             r = &mut frame_fut => match r {
                 Ok(Frame::Event(ev)) => renderer.handle(ev),
-                Ok(Frame::EndOfStream { exit_code }) => {
-                    if exit_code != 0 {
-                        std::process::exit(exit_code);
-                    }
-                    return Ok(());
+                Ok(Frame::EndOfStream { exit_code: 0, .. }) => return Ok(()),
+                Ok(Frame::EndOfStream { exit_code, error }) => {
+                    return Err(CliError::JobFailed { job_id, exit_code, error });
                 }
                 Ok(other) => {
                     return Err(CliError::MalformedFrame(format!("unexpected frame: {other:?}")));
@@ -167,13 +168,19 @@ pub async fn attach_loop(
     }
 }
 
+/// The tracing target of log lines forwarded from the daemon. The client's
+/// log filter has to let it through, or they are dropped without a trace.
+pub const FORWARDED_LOG_TARGET: &str = "daemon";
+
 fn emit_log(level: LogLevel, target: &str, message: &str) {
     match level {
-        LogLevel::Error => tracing::error!(target: "daemon", "{target}: {message}"),
-        LogLevel::Warn => tracing::warn!(target: "daemon", "{target}: {message}"),
-        LogLevel::Info => tracing::info!(target: "daemon", "{target}: {message}"),
-        LogLevel::Debug => tracing::debug!(target: "daemon", "{target}: {message}"),
-        LogLevel::Trace => tracing::trace!(target: "daemon", "{target}: {message}"),
+        LogLevel::Error => {
+            tracing::error!(target: FORWARDED_LOG_TARGET, "{target}: {message}");
+        }
+        LogLevel::Warn => tracing::warn!(target: FORWARDED_LOG_TARGET, "{target}: {message}"),
+        LogLevel::Info => tracing::info!(target: FORWARDED_LOG_TARGET, "{target}: {message}"),
+        LogLevel::Debug => tracing::debug!(target: FORWARDED_LOG_TARGET, "{target}: {message}"),
+        LogLevel::Trace => tracing::trace!(target: FORWARDED_LOG_TARGET, "{target}: {message}"),
     }
 }
 
@@ -292,6 +299,7 @@ fn record_to_json(r: &JobRecord) -> serde_json::Value {
         "started_at": r.started_at,
         "finished_at": r.finished_at,
         "exit_code": r.exit_code,
+        "error": r.error,
     })
 }
 
@@ -326,6 +334,9 @@ fn print_status_table(snap: &StatusSnapshot) {
         for j in &snap.recent {
             let ec = j.exit_code.map(|c| format!("exit {c}")).unwrap_or_default();
             println!("  {} ({:?}) {} {}", j.job_id, j.kind, j.args_summary, ec);
+            if let Some(error) = &j.error {
+                println!("      {error}");
+            }
         }
     }
 }

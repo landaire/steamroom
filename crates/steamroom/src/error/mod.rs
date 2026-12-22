@@ -1,3 +1,4 @@
+use crate::client::SessionEnd;
 use crate::depot::AppId;
 use crate::enums::EResultError;
 use crate::messages::EMsg;
@@ -27,6 +28,11 @@ pub enum Error {
         status: reqwest::StatusCode,
         retry_after: Option<u64>,
     },
+
+    /// The server did not take the connection or stopped sending. See
+    /// [`CdnTimeouts`](crate::cdn::CdnTimeouts).
+    #[error("CDN server {host} stopped responding")]
+    CdnTimeout { host: String },
 
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
@@ -86,6 +92,30 @@ pub enum ConnectionError {
 
     #[error("disconnected")]
     Disconnected,
+
+    /// The session is over, or its connection ended before the login was
+    /// complete; every call on the client fails with this. Log in again on a
+    /// new connection.
+    #[error("Steam session ended: {0}")]
+    SessionEnded(#[source] SessionEnd),
+
+    /// Steam did not respond in time before the login was complete. The
+    /// connection cannot be used any more. A logged-in client reports
+    /// `SessionEnded` instead.
+    #[error("Steam did not respond in time")]
+    NoAnswer,
+
+    /// Steam reported that it could not work on the request.
+    #[error("Steam reported that the request failed")]
+    RequestFailed,
+
+    #[error("this connection is already logged in")]
+    AlreadyLoggedIn,
+
+    /// The client was used outside a tokio runtime. It needs one for its
+    /// deadlines and to keep a session alive.
+    #[error("the Steam client needs a running tokio runtime")]
+    NoRuntime,
 
     #[error("io: {0}")]
     Io(#[from] std::io::Error),

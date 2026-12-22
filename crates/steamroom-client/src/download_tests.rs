@@ -40,6 +40,94 @@ mod anon {
     pub const STEAMWORKS_COMMON_REDIST_APP: AppId = AppId(228980);
 }
 
+/// CDN servers over real sockets: one that takes the connection and stays
+/// silent, and one that has every chunk.
+mod silent_cdn {
+    use super::*;
+    use crate::download::CdnChunkFetcher;
+    use crate::download::RetryConfig;
+    use std::time::Duration;
+    use steamroom::cdn::CdnClient;
+    use steamroom::cdn::CdnServer;
+    use steamroom::cdn::CdnServerPool;
+    use steamroom::cdn::CdnTimeouts;
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    async fn listen() -> (TcpListener, CdnServer) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, CdnServer::http("127.0.0.1", port))
+    }
+
+    /// Download one file of one chunk from `servers`, trying it twice.
+    async fn download(
+        servers: Vec<CdnServer>,
+        content: &[u8],
+        key: &DepotKey,
+        dir: &std::path::Path,
+    ) -> Result<(), String> {
+        let manifest =
+            DepotManifest::new(vec![file_with_chunks("a.bin", vec![chunk_at(content, 0)])]);
+        let cdn = CdnClient::with_timeouts(CdnTimeouts {
+            connect: Duration::from_secs(5),
+            read: Duration::from_secs(1),
+        })
+        .unwrap();
+        let fetcher = CdnChunkFetcher::new(cdn, CdnServerPool::new(servers), None);
+        let job = DepotJob::builder()
+            .depot_id(anon::SPACEWAR_DEPOT)
+            .depot_key(key.clone())
+            .install_dir(dir.to_path_buf())
+            .retry(RetryConfig {
+                max_attempts: 2,
+                initial_delay: Duration::from_millis(1),
+            })
+            .build()
+            .unwrap();
+        match job.download(&manifest, Arc::new(fetcher)).await {
+            Ok(_) => Ok(()),
+            Err(report) => Err(report.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_chunk_that_times_out_is_fetched_from_another_server() {
+        let key = DepotKey([7; 32]);
+        let content = b"chunk content";
+        let (_silent_listener, silent) = listen().await;
+        let (listener, good) = listen().await;
+        let body = enc(content, &key);
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(&body).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        // The pool starts with the first server.
+        download(vec![silent, good], content, &key, dir.path())
+            .await
+            .expect("the second server has the chunk");
+        assert_eq!(std::fs::read(dir.path().join("a.bin")).unwrap(), content);
+    }
+
+    #[tokio::test]
+    async fn a_download_fails_when_every_server_is_silent() {
+        let (_first, a) = listen().await;
+        let (_second, b) = listen().await;
+        let dir = tempfile::tempdir().unwrap();
+        let err = download(vec![a, b], b"x", &DepotKey([7; 32]), dir.path())
+            .await
+            .expect_err("no server answers");
+        assert!(err.contains("stopped responding"), "{err}");
+    }
+}
+
 struct NullFetcher;
 
 impl ChunkFetcher for NullFetcher {

@@ -66,7 +66,8 @@ pub async fn fetch_cm_servers() -> Result<Vec<CmServer>, Error> {
     let url = "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cellid=0";
     crate::tls::ensure_crypto_provider();
     let client = reqwest::Client::new();
-    let resp: CmListResponse = client.get(url).send().await?.json().await?;
+    let request = client.get(url).timeout(crate::client::CALL_TIMEOUT);
+    let resp: CmListResponse = request.send().await?.json().await?;
 
     let mut servers = Vec::new();
 

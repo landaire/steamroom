@@ -81,6 +81,14 @@ impl<T: Transport> Transport for RecordingTransport<T> {
             Ok(data)
         })
     }
+
+    fn is_live(&self) -> bool {
+        self.inner.is_live()
+    }
+
+    fn last_progress(&self) -> Option<tokio::time::Instant> {
+        self.inner.last_progress()
+    }
 }
 
 #[cfg(test)]

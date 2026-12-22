@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use tokio::sync::Mutex;
 use tokio::sync::broadcast;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 /// How long a graceful `daemon stop` waits for the active job before
@@ -20,7 +21,6 @@ use crate::daemon::proto::Event;
 use crate::daemon::proto::JobId;
 use crate::daemon::proto::JobKind;
 use crate::daemon::proto::JobRecord;
-use crate::daemon::proto::LogLevel;
 use crate::daemon::proto::ProgressUpdate;
 use crate::daemon::proto::Request;
 use crate::daemon::proto::StatusSnapshot;
@@ -43,13 +43,43 @@ pub struct RunningJob {
     pub cancel: CancellationToken,
 }
 
+/// How a job ended: its exit status and, unless it succeeded, why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobOutcome {
+    pub exit_code: i32,
+    pub error: Option<String>,
+}
+
+impl JobOutcome {
+    const SUCCESS: Self = Self {
+        exit_code: 0,
+        error: None,
+    };
+
+    fn failed(exit_code: i32, error: impl std::fmt::Display) -> Self {
+        Self {
+            exit_code,
+            error: Some(error.to_string()),
+        }
+    }
+
+    fn cancelled() -> Self {
+        Self::failed(130, crate::errors::CliError::Cancelled)
+    }
+
+    /// The job never got to its own end: 130, as for a cancelled job.
+    fn daemon_stopped() -> Self {
+        Self::failed(130, "the daemon stopped before the job finished")
+    }
+}
+
 pub struct DaemonState {
     pub queue: Mutex<VecDeque<QueuedJob>>,
     pub active: Mutex<Option<RunningJob>>,
     pub recent: Mutex<RingBuffer<JobRecord>>,
-    /// Exit codes of the jobs a refused login failed. `recent` is bounded, so
-    /// a long queue would evict the ones attached clients still wait for.
-    refused: Mutex<HashMap<JobId, i32>>,
+    /// Outcomes of the jobs that failed without running. `recent` is bounded,
+    /// so a long queue would evict the ones attached clients still wait for.
+    not_run: Mutex<HashMap<JobId, JobOutcome>>,
     /// Per-job event history for `attach <id>` to a finished job. The
     /// collector task (spawned in `serve_resumed`) populates this from
     /// the broadcast channel; the Attach handler dumps it before
@@ -82,7 +112,7 @@ impl DaemonState {
             queue: Mutex::new(VecDeque::new()),
             active: Mutex::new(None),
             recent: Mutex::new(RingBuffer::new(32)),
-            refused: Mutex::new(HashMap::new()),
+            not_run: Mutex::new(HashMap::new()),
             replay: Mutex::new(ReplayBuffer::new(32, 200)),
             events,
             next_job_id: AtomicU64::new(1),
@@ -212,19 +242,23 @@ impl DaemonState {
         let _ = self.events.send(Event::QueueChanged { snapshot: snap });
     }
 
-    /// Look up a recently-finished job by id. Used by `stream_events` to
-    /// recover the terminal exit code after a broadcast lag.
-    pub async fn recent_exit_code(&self, job_id: JobId) -> Option<i32> {
+    /// How a recently finished job ended.
+    pub async fn recent_outcome(&self, job_id: JobId) -> Option<JobOutcome> {
         let recent = self
             .recent
             .lock()
             .await
             .iter()
             .find(|r| r.job_id == job_id)
-            .and_then(|r| r.exit_code);
+            .and_then(|r| {
+                Some(JobOutcome {
+                    exit_code: r.exit_code?,
+                    error: r.error.clone(),
+                })
+            });
         match recent {
-            Some(exit_code) => Some(exit_code),
-            None => self.refused.lock().await.get(&job_id).copied(),
+            Some(outcome) => Some(outcome),
+            None => self.not_run.lock().await.get(&job_id).cloned(),
         }
     }
 }
@@ -239,6 +273,7 @@ fn job_record_for_queued(j: &QueuedJob) -> JobRecord {
         started_at: None,
         finished_at: None,
         exit_code: None,
+        error: None,
         progress: None,
     }
 }
@@ -409,50 +444,6 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// True if the error suggests the underlying CM connection is gone
-/// rather than the request being malformed. Used by the worker to drop
-/// the SteamClient and force a fresh login on the next job.
-fn is_disconnected(err: &crate::errors::CliError) -> bool {
-    use crate::errors::CliError;
-    use steamroom::error::ConnectionError;
-    use steamroom::error::Error as SteamError;
-
-    if matches!(
-        err,
-        CliError::Steam(SteamError::Connection(
-            ConnectionError::Disconnected
-                | ConnectionError::EncryptionFailed
-                | ConnectionError::DnsResolutionFailed,
-        ))
-    ) {
-        return true;
-    }
-
-    // A dropped CM/CDN socket (e.g. Steam closing an idle connection) surfaces
-    // as an io::Error wrapped at varying depths: CliError::Io, SteamError::Io,
-    // or ConnectionError::Io. Matching one layer misses the others, so walk the
-    // whole source chain and treat any connection-flavored io::Error as a
-    // disconnect. Without this the worker keeps reusing the dead client and
-    // every subsequent job fails instead of reauthenticating.
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(e) = source {
-        if let Some(io) = e.downcast_ref::<std::io::Error>()
-            && matches!(
-                io.kind(),
-                std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::UnexpectedEof
-                    | std::io::ErrorKind::NotConnected
-                    | std::io::ErrorKind::ConnectionAborted
-            )
-        {
-            return true;
-        }
-        source = e.source();
-    }
-    false
-}
-
 /// Authentication selected when the daemon starts. The mode and account
 /// remain fixed across reconnects.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -519,14 +510,95 @@ pub enum WorkerExit {
     LoginRefused(crate::errors::CliError),
 }
 
-/// First wait before retrying a login that failed for any reason other
-/// than a refusal (network, Steam unavailable); doubled per failure up to
-/// `LOGIN_RETRY_MAX`.
+/// First wait before the login that follows a failed one; doubled per
+/// failure up to `LOGIN_RETRY_MAX`. See [`LoginBackoff`] for what fails.
 const LOGIN_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(30);
 const LOGIN_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
-fn next_login_retry(delay: std::time::Duration) -> std::time::Duration {
-    (delay * 2).min(LOGIN_RETRY_MAX)
+/// How long a session has to stay up to prove that logging in works. As long
+/// as the longest wait: sessions that all last this long need no more logins
+/// than the backoff allows at its slowest.
+const SESSION_PROVEN_AFTER: std::time::Duration = LOGIN_RETRY_MAX;
+
+/// Keeps logins apart for as long as they do not lead to a working session.
+/// A login fails when it returns an error other than a refusal (network,
+/// Steam unavailable), and also when its session ends before it proved
+/// itself. It lives as long as the worker, so Steam accepting and then
+/// ending every session does not cost one login per queued job.
+struct LoginBackoff {
+    next_wait: std::time::Duration,
+    not_before: Option<Instant>,
+}
+
+impl LoginBackoff {
+    fn new() -> Self {
+        Self {
+            next_wait: LOGIN_RETRY_FIRST,
+            not_before: None,
+        }
+    }
+
+    /// Record a failure at `at` and return the wait it causes.
+    fn failed(&mut self, at: Instant) -> std::time::Duration {
+        let wait = self.next_wait;
+        self.not_before = Some(at + wait);
+        self.next_wait = (wait * 2).min(LOGIN_RETRY_MAX);
+        wait
+    }
+
+    fn session_ended(&mut self, session: &DaemonSession) {
+        let ended = session.ended.unwrap_or_else(Instant::now);
+        let answered = session.client.answered_calls() > session.answered_by_login;
+        if answered && ended.duration_since(session.opened) >= SESSION_PROVEN_AFTER {
+            *self = Self::new();
+        } else {
+            self.failed(ended);
+        }
+    }
+
+    /// How long the next login has to wait.
+    fn remaining(&self) -> std::time::Duration {
+        self.not_before
+            .map(|at| at.saturating_duration_since(Instant::now()))
+            // No failure, no wait.
+            .unwrap_or_default()
+    }
+}
+
+/// The daemon's logged-in client, with what [`LoginBackoff`] needs to judge
+/// its session.
+struct DaemonSession {
+    client: SteamClient<LoggedIn>,
+    opened: Instant,
+    answered_by_login: u64,
+    /// When the session ended, if a job was running then.
+    ended: Option<Instant>,
+}
+
+impl DaemonSession {
+    fn new(client: SteamClient<LoggedIn>) -> Self {
+        Self {
+            opened: Instant::now(),
+            answered_by_login: client.answered_calls(),
+            ended: None,
+            client,
+        }
+    }
+
+    /// Run a job, noting when the session ends meanwhile: a long download
+    /// goes on without it.
+    async fn run<T>(&mut self, job: impl Future<Output = T>) -> T {
+        let Self { client, ended, .. } = self;
+        let mut job = std::pin::pin!(job);
+        let mut closed = std::pin::pin!(client.closed());
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut closed, if ended.is_none() => *ended = Some(Instant::now()),
+                result = &mut job => return result,
+            }
+        }
+    }
 }
 
 /// Why `login_until_refused` gave up.
@@ -536,48 +608,53 @@ enum LoginStop {
     Cancelled,
 }
 
-/// Log in, retrying failures other than a refusal with a growing delay, so
-/// a lost connection keeps the job instead of failing it, and a refused
+/// Log in when `backoff` allows it, retrying failures other than a refusal,
+/// so a lost connection keeps the job instead of failing it, and a refused
 /// token is tried exactly once.
-async fn login_until_refused<T, Login, LoginFut, Sleep, SleepFut>(
+async fn login_until_refused<T, Login, LoginFut>(
     mut login: Login,
-    mut sleep: Sleep,
+    backoff: &mut LoginBackoff,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
-    mut on_retry: impl FnMut(&crate::errors::CliError, std::time::Duration),
 ) -> Result<T, LoginStop>
 where
     Login: FnMut() -> LoginFut,
     LoginFut: Future<Output = Result<T, crate::errors::CliError>>,
-    Sleep: FnMut(std::time::Duration) -> SleepFut,
-    SleepFut: Future<Output = ()>,
 {
-    let mut delay = LOGIN_RETRY_FIRST;
+    let wait = backoff.remaining();
+    if !wait.is_zero() {
+        tracing::warn!(
+            "the last Steam login did not last; logging in again in {}s",
+            wait.as_secs()
+        );
+    }
     loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(LoginStop::Cancelled),
+            () = shutdown.cancelled() => return Err(LoginStop::Cancelled),
+            () = tokio::time::sleep(backoff.remaining()) => {}
+        }
         match login().await {
             Ok(client) => return Ok(client),
             Err(e) if e.is_login_refused() => return Err(LoginStop::Refused(e)),
             Err(e) => {
-                on_retry(&e, delay);
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(LoginStop::Cancelled),
-                    () = shutdown.cancelled() => return Err(LoginStop::Cancelled),
-                    () = sleep(delay) => {}
-                }
-                delay = next_login_retry(delay);
+                let wait = backoff.failed(Instant::now());
+                tracing::warn!("login failed: {e}; retrying in {}s", wait.as_secs());
             }
         }
     }
 }
 
-/// Record the active job as finished with `exit_code`.
-async fn finish_active_job(state: &DaemonState, record: JobRecord, exit_code: i32) {
+/// Record the active job as finished.
+async fn finish_active_job(state: &DaemonState, record: JobRecord, outcome: JobOutcome) {
+    let JobOutcome { exit_code, error } = outcome;
     let job_id = record.job_id;
     *state.active.lock().await = None;
     let mut finished = record;
     finished.finished_at = Some(unix_now());
     finished.exit_code = Some(exit_code);
+    finished.error = error;
     state.recent.lock().await.push(finished);
     let _ = state.events.send(Event::JobFinished { job_id, exit_code });
     state.broadcast_snapshot().await;
@@ -587,13 +664,30 @@ async fn finish_active_job(state: &DaemonState, record: JobRecord, exit_code: i3
 #[derive(Debug, PartialEq, Eq)]
 pub struct NotAccepting;
 
-/// Refuse new jobs and fail every queued one with `exit_code` without
+/// The span every log line about a job is emitted in. It puts the job id in
+/// the daemon log and sends the line to the clients attached to the job.
+fn job_span(job_id: JobId) -> tracing::Span {
+    tracing::info_span!("job", job_id = job_id.0)
+}
+
+/// Refuse new jobs and fail every queued one with `outcome` without
 /// running it.
-async fn fail_queued_jobs(state: &DaemonState, exit_code: i32) {
+async fn fail_queued_jobs(state: &DaemonState, outcome: &JobOutcome) {
     let queued = state.stop_accepting_and_drain().await;
     let now = unix_now();
+    let exit_code = outcome.exit_code;
     for job in queued {
-        state.refused.lock().await.insert(job.job_id, exit_code);
+        job_span(job.job_id).in_scope(|| {
+            tracing::error!(
+                "job not run: {}",
+                outcome.error.as_deref().unwrap_or("no reason recorded")
+            );
+        });
+        state
+            .not_run
+            .lock()
+            .await
+            .insert(job.job_id, outcome.clone());
         state.recent.lock().await.push(JobRecord {
             job_id: job.job_id,
             kind: job.kind,
@@ -603,6 +697,7 @@ async fn fail_queued_jobs(state: &DaemonState, exit_code: i32) {
             started_at: None,
             finished_at: Some(now),
             exit_code: Some(exit_code),
+            error: outcome.error.clone(),
             progress: None,
         });
         let _ = state.events.send(Event::JobFinished {
@@ -613,30 +708,97 @@ async fn fail_queued_jobs(state: &DaemonState, exit_code: i32) {
     state.broadcast_snapshot().await;
 }
 
+/// Fail the jobs a stopping daemon leaves behind: the one its worker was
+/// running and the queued ones. Call it once the worker is gone.
+pub async fn fail_unfinished_jobs(state: &DaemonState) {
+    let outcome = JobOutcome::daemon_stopped();
+    let interrupted = state.active.lock().await.take();
+    if let Some(running) = interrupted {
+        job_span(running.record.job_id)
+            .in_scope(|| tracing::error!("job failed: the daemon stopped before it finished"));
+        finish_active_job(state, running.record, outcome.clone()).await;
+    }
+    fail_queued_jobs(state, &outcome).await;
+}
+
+/// Why a job did not succeed.
+enum JobFailure {
+    Failed(crate::errors::CliError),
+    /// Steam refused the login the job needed.
+    LoginRefused(crate::errors::CliError),
+}
+
+impl From<LoginStop> for JobFailure {
+    fn from(stop: LoginStop) -> Self {
+        match stop {
+            LoginStop::Refused(e) => Self::LoginRefused(e),
+            LoginStop::Cancelled => Self::Failed(crate::errors::CliError::Cancelled),
+        }
+    }
+}
+
+/// Waits for the end of `session`, and forever without one.
+async fn session_closed(session: Option<&DaemonSession>) {
+    match session {
+        Some(session) => drop(session.client.closed().await),
+        None => std::future::pending().await,
+    }
+}
+
 /// Single-job worker loop. Holds the SteamClient lazily: it is acquired
 /// on the first job that needs it and recreated with the daemon's fixed
-/// authentication mode after a connection-loss error.
+/// authentication mode after its session ended.
 pub async fn worker_loop(
     state: Arc<DaemonState>,
     initial_client: Option<SteamClient<LoggedIn>>,
     daemon_auth: DaemonAuth,
 ) -> WorkerExit {
-    let mut client = initial_client;
-    while let Some(job) = wait_for_next_job(&state).await {
-        let started_at = unix_now();
-        let sink = BroadcastSink {
-            job_id: job.job_id,
-            events: state.events.clone(),
+    worker_loop_with_login(state, initial_client, || daemon_login(&daemon_auth)).await
+}
+
+/// [`worker_loop`] with the login as a parameter, so tests can run it
+/// against a fake Steam.
+pub async fn worker_loop_with_login<Login, LoginFut>(
+    state: Arc<DaemonState>,
+    initial_client: Option<SteamClient<LoggedIn>>,
+    mut login: Login,
+) -> WorkerExit
+where
+    Login: FnMut() -> LoginFut,
+    LoginFut: Future<Output = Result<SteamClient<LoggedIn>, crate::errors::CliError>>,
+{
+    use tracing::Instrument;
+
+    let mut session = initial_client.map(DaemonSession::new);
+    let mut backoff = LoginBackoff::new();
+    loop {
+        let next = tokio::select! {
+            // A dead session goes first, so a job that is ready too does not
+            // start on it.
+            biased;
+            () = session_closed(session.as_ref()) => {
+                // The client library has logged why. An idle daemon does not
+                // log in again before it has something to do.
+                tracing::info!("no Steam session; the next job logs in again");
+                if let Some(ended) = session.take() {
+                    backoff.session_ended(&ended);
+                }
+                continue;
+            }
+            next = wait_for_next_job(&state) => next,
         };
+        let Some(job) = next else { break };
+        let job_id = job.job_id;
         let record = JobRecord {
-            job_id: job.job_id,
+            job_id,
             kind: job.kind,
             args_summary: job.args_summary.clone(),
             priority: job.priority,
             submitted_at: job.submitted_at,
-            started_at: Some(started_at),
+            started_at: Some(unix_now()),
             finished_at: None,
             exit_code: None,
+            error: None,
             progress: None,
         };
         {
@@ -647,7 +809,7 @@ pub async fn worker_loop(
             });
         }
         let _ = state.events.send(Event::JobStarted {
-            job_id: job.job_id,
+            job_id,
             kind: job.kind,
             args_summary: job.args_summary.clone(),
         });
@@ -657,121 +819,33 @@ pub async fn worker_loop(
         // queue/active state-of-the-world.
         state.broadcast_snapshot().await;
 
-        let sink: Arc<dyn JobSink> = Arc::new(sink);
-        // Ensure we have a client. For local_info this is wasted work
-        // since the dispatch arm ignores the client, but the cost is
-        // bounded by lazy_login's network round-trip and only fires
-        // once per disconnect/restart.
-        let active_client = match &client {
-            Some(c) => c.clone(),
-            None => {
-                let login = login_until_refused(
-                    || daemon_login(&daemon_auth),
-                    tokio::time::sleep,
-                    &job.cancel,
-                    &state.shutdown,
-                    |e, delay| {
-                        let _ = state.events.send(Event::Log {
-                            job_id: Some(job.job_id),
-                            level: LogLevel::Warn,
-                            target: "daemon::worker".into(),
-                            message: format!("login failed: {e}; retrying in {}s", delay.as_secs()),
-                        });
-                    },
-                )
-                .await;
-                match login {
-                    Ok(c) => {
-                        client = Some(c.clone());
-                        c
-                    }
-                    Err(LoginStop::Cancelled) => {
-                        finish_active_job(&state, record, 130).await;
-                        continue;
-                    }
-                    Err(LoginStop::Refused(e)) => {
-                        let _ = state.events.send(Event::Log {
-                            job_id: Some(job.job_id),
-                            level: LogLevel::Error,
-                            target: "daemon::worker".into(),
-                            message: format!("login refused, stopping the daemon: {e}"),
-                        });
-                        let exit_code = e.exit_code();
-                        state.refused.lock().await.insert(job.job_id, exit_code);
-                        finish_active_job(&state, record, exit_code).await;
-                        fail_queued_jobs(&state, exit_code).await;
-                        return WorkerExit::LoginRefused(e);
-                    }
-                }
+        let span = job_span(job_id);
+        let result = run_job(&state, job, &mut session, &mut backoff, &mut login)
+            .instrument(span.clone())
+            .await;
+        // Logged before JobFinished is sent, which ends an attached stream.
+        let outcome = span.in_scope(|| match &result {
+            Ok(()) => JobOutcome::SUCCESS,
+            Err(JobFailure::Failed(crate::errors::CliError::Cancelled)) => {
+                tracing::info!("job cancelled");
+                JobOutcome::cancelled()
             }
-        };
-        use futures::future::FutureExt;
-        use tracing::Instrument;
-        let dispatch_fut = dispatch(job.request, active_client, sink.clone(), job.cancel.clone())
-            .instrument(tracing::info_span!("job", job_id = job.job_id.0));
-        let dispatch_result = match std::panic::AssertUnwindSafe(dispatch_fut)
-            .catch_unwind()
-            .await
-        {
-            Ok(res) => res,
-            Err(payload) => {
-                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                    s.to_string()
-                } else if let Some(s) = payload.downcast_ref::<String>() {
-                    s.clone()
-                } else {
-                    "(non-string panic payload)".into()
-                };
-                let _ = state.events.send(Event::Log {
-                    job_id: Some(job.job_id),
-                    level: LogLevel::Error,
-                    target: "daemon::worker".into(),
-                    message: format!("job panicked: {msg}"),
-                });
-                Err(crate::errors::CliError::Io(std::io::Error::other(
-                    "job panicked",
-                )))
+            Err(JobFailure::Failed(e)) => {
+                tracing::error!("job failed: {e}");
+                JobOutcome::failed(1, e)
             }
-        };
-        let exit_code = match dispatch_result {
-            Ok(()) => 0,
-            Err(crate::errors::CliError::Cancelled) => 130,
-            Err(e) => {
-                if is_disconnected(&e) {
-                    // CM connection looks dead. Drop the client; the next
-                    // job will trigger a lazy reauth.
-                    client = None;
-                    let _ = state.events.send(Event::Log {
-                        job_id: None,
-                        level: LogLevel::Warn,
-                        target: "daemon::worker".into(),
-                        message: "Steam connection lost; will reauthenticate on next job".into(),
-                    });
-                }
-                let _ = state.events.send(Event::Log {
-                    job_id: Some(job.job_id),
-                    level: LogLevel::Error,
-                    target: "daemon::worker".into(),
-                    message: format!("{e}"),
-                });
-                1
+            Err(JobFailure::LoginRefused(e)) => {
+                tracing::error!("job failed: login refused, stopping the daemon: {e}");
+                JobOutcome::failed(e.exit_code(), e)
             }
-        };
-
-        {
-            let mut active = state.active.lock().await;
-            *active = None;
-        }
-        let mut finished = record;
-        finished.finished_at = Some(unix_now());
-        finished.exit_code = Some(exit_code);
-        state.recent.lock().await.push(finished);
-        let _ = state.events.send(Event::JobFinished {
-            job_id: job.job_id,
-            exit_code,
         });
-        // active cleared, recent grew -- refresh subscribed clients.
-        state.broadcast_snapshot().await;
+        finish_active_job(&state, record, outcome.clone()).await;
+        if let Err(JobFailure::LoginRefused(e)) = result {
+            // Kept outside the bounded `recent`, which the queue can flush.
+            state.not_run.lock().await.insert(job_id, outcome.clone());
+            fail_queued_jobs(&state, &outcome).await;
+            return WorkerExit::LoginRefused(e);
+        }
     }
     // If we got here because accepting was cancelled and the queue is empty,
     // signal full shutdown so the accept loop and any Subscribe streams wind down.
@@ -781,6 +855,96 @@ pub async fn worker_loop(
     WorkerExit::Drained
 }
 
+/// Run one job on the daemon's session, logging in first when there is none.
+/// A job that needs no session neither waits for one nor costs a login.
+///
+/// A session can be dead before anything has noticed. A job that finds out,
+/// before Steam answered any of its calls, has done nothing yet: it runs
+/// once more on a new session. Jobs only read from Steam, so this holds for
+/// a call that got no answer in time too. A job Steam did answer is not
+/// repeated.
+async fn run_job<Login, LoginFut>(
+    state: &DaemonState,
+    mut job: QueuedJob,
+    session: &mut Option<DaemonSession>,
+    backoff: &mut LoginBackoff,
+    login: &mut Login,
+) -> Result<(), JobFailure>
+where
+    Login: FnMut() -> LoginFut,
+    LoginFut: Future<Output = Result<SteamClient<LoggedIn>, crate::errors::CliError>>,
+{
+    let sink: Arc<dyn JobSink> = Arc::new(BroadcastSink {
+        job_id: job.job_id,
+        events: state.events.clone(),
+    });
+
+    job.request = match job.request {
+        Request::LocalInfo { args, .. } => {
+            let work = crate::commands::local_info::run_local_info(args.into(), sink, job.cancel);
+            return catch_panic(work).await.map_err(JobFailure::Failed);
+        }
+        Request::Files { args, .. } if args.manifest_file.is_some() => {
+            let work = crate::commands::files::run_files(args.into(), None, sink, job.cancel);
+            return catch_panic(work).await.map_err(JobFailure::Failed);
+        }
+        request => request,
+    };
+
+    if let Some(mut open) = session.take() {
+        let answered = open.client.answered_calls();
+        let work = dispatch(
+            job.request.clone(),
+            open.client.clone(),
+            sink.clone(),
+            job.cancel.clone(),
+        );
+        let result = open.run(catch_panic(work)).await;
+        match result {
+            Err(e) if e.is_session_ended() && open.client.answered_calls() == answered => {
+                tracing::warn!("{e} before the job did anything; retrying it on a new session");
+                backoff.session_ended(&open);
+            }
+            result => {
+                *session = Some(open);
+                return result.map_err(JobFailure::Failed);
+            }
+        }
+        // `open` is dropped here, which closes the old connection before the
+        // new login.
+    }
+
+    let client = login_until_refused(login, backoff, &job.cancel, &state.shutdown).await?;
+    let work = dispatch(job.request, client.clone(), sink, job.cancel);
+    session
+        .insert(DaemonSession::new(client))
+        .run(catch_panic(work))
+        .await
+        .map_err(JobFailure::Failed)
+}
+
+/// Run a job, with a panic turned into an error.
+async fn catch_panic(
+    job: impl Future<Output = Result<(), crate::errors::CliError>>,
+) -> Result<(), crate::errors::CliError> {
+    use futures::future::FutureExt;
+
+    std::panic::AssertUnwindSafe(job)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|payload| {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                s
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.as_str()
+            } else {
+                "(non-string panic payload)"
+            };
+            Err(crate::errors::CliError::JobPanicked(msg.to_string()))
+        })
+}
+
+/// Run a job that needs a session.
 async fn dispatch(
     req: Request,
     client: SteamClient<LoggedIn>,
@@ -815,8 +979,8 @@ async fn dispatch(
             // show_progress=false: progress flows via sink.progress, not indicatif.
             commands::workshop::run_workshop(args.into(), client, sink, cancel, false).await
         }
-        Request::LocalInfo { args, .. } => {
-            commands::local_info::run_local_info(args.into(), sink, cancel).await
+        Request::LocalInfo { .. } => {
+            unreachable!("run_job runs jobs that need no session itself");
         }
         Request::Status
         | Request::Subscribe
@@ -902,14 +1066,11 @@ where
                         return;
                     }
                     if let Some(running) = state.active.lock().await.as_ref() {
-                        let _ = state.events.send(Event::Log {
-                            job_id: Some(running.record.job_id),
-                            level: LogLevel::Warn,
-                            target: "daemon::stop".into(),
-                            message: format!(
+                        job_span(running.record.job_id).in_scope(|| {
+                            tracing::warn!(
                                 "graceful stop grace ({}s) elapsed; cancelling active job",
                                 GRACEFUL_STOP_GRACE.as_secs()
-                            ),
+                            );
                         });
                         running.cancel.cancel();
                     }
@@ -955,7 +1116,7 @@ where
                 // Either finished or never existed. If finished, replay
                 // the buffered events before EndOfStream so the user
                 // sees stdout/log/progress, not just an exit code.
-                if let Some(exit_code) = state.recent_exit_code(job_id).await {
+                if let Some(outcome) = state.recent_outcome(job_id).await {
                     let events = state.replay.lock().await.events_for(job_id);
                     if let Some(events) = events {
                         for ev in events {
@@ -964,7 +1125,7 @@ where
                             }
                         }
                     }
-                    let _ = write_frame(&mut stream, &Frame::EndOfStream { exit_code }).await;
+                    write_end(&mut stream, outcome).await;
                 } else {
                     let _ = write_frame(
                         &mut stream,
@@ -1040,6 +1201,15 @@ where
     }
 }
 
+async fn write_end<S>(stream: &mut S, outcome: JobOutcome)
+where
+    S: AsyncWrite + Unpin,
+{
+    let JobOutcome { exit_code, error } = outcome;
+    // Fails when the client is gone; that is fine.
+    let _ = write_frame(stream, &Frame::EndOfStream { exit_code, error }).await;
+}
+
 async fn stream_events<S>(
     state: Arc<DaemonState>,
     stream: &mut S,
@@ -1054,13 +1224,12 @@ async fn stream_events<S>(
                 // A job that finished before the shutdown (a refused login
                 // fails every job) reports its recorded status.
                 let recorded = match filter {
-                    Some(want) => state.recent_exit_code(want).await,
+                    Some(want) => state.recent_outcome(want).await,
                     None => None,
                 };
-                // Otherwise the job was cut off by the shutdown: 130, as for
-                // a cancelled job.
-                let exit_code = recorded.unwrap_or(130);
-                let _ = write_frame(stream, &Frame::EndOfStream { exit_code }).await;
+                // Otherwise the job was cut off by the shutdown.
+                let outcome = recorded.unwrap_or_else(JobOutcome::daemon_stopped);
+                write_end(stream, outcome).await;
                 return;
             }
             ev = rx.recv() => match ev {
@@ -1074,26 +1243,33 @@ async fn stream_events<S>(
                     // = Some(id)) but is just another broadcast to a global
                     // Subscribe (filter = None) -- the TUI / monitor stays
                     // up for the next job.
-                    let terminal_exit = match (&ev, filter) {
-                        (Event::JobFinished { exit_code, .. }, Some(_)) => Some(*exit_code),
+                    let finished = match (&ev, filter) {
+                        (Event::JobFinished { job_id, exit_code }, Some(_)) => {
+                            Some((*job_id, *exit_code))
+                        }
                         _ => None,
                     };
                     if write_frame(stream, &Frame::Event(ev)).await.is_err() {
                         return; // Client dropped; that is fine.
                     }
-                    if let Some(exit_code) = terminal_exit {
-                        let _ = write_frame(stream, &Frame::EndOfStream { exit_code }).await;
+                    if let Some((job_id, exit_code)) = finished {
+                        // Only a job cancelled in the queue is not recorded.
+                        let outcome = state.recent_outcome(job_id).await.unwrap_or(JobOutcome {
+                            exit_code,
+                            ..JobOutcome::cancelled()
+                        });
+                        write_end(stream, outcome).await;
                         return;
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     // If the filtered job already finished while we were lagging,
-                    // recover its exit code from `recent` and write the terminal
+                    // recover its outcome from `recent` and write the terminal
                     // frame. Otherwise resume reading and hope the buffer recovers.
                     if let Some(want) = filter
-                        && let Some(exit_code) = state.recent_exit_code(want).await
+                        && let Some(outcome) = state.recent_outcome(want).await
                     {
-                        let _ = write_frame(stream, &Frame::EndOfStream { exit_code }).await;
+                        write_end(stream, outcome).await;
                         return;
                     }
                     continue;
@@ -1311,6 +1487,7 @@ mod tests {
             started_at: Some(0),
             finished_at: None,
             exit_code: None,
+            error: None,
             progress: None,
         };
         *s.active.lock().await = Some(RunningJob {
@@ -1348,53 +1525,46 @@ mod login_retry_tests {
         }
     }
 
-    /// Runs `login_until_refused` over scripted login results, recording
-    /// each requested delay instead of sleeping.
+    /// Runs `login_until_refused` over scripted login results on paused
+    /// time. Returns the second at which each login was attempted.
     async fn run(
         mut results: Vec<Result<u32, CliError>>,
         cancel: &CancellationToken,
-    ) -> (Result<u32, LoginStop>, usize, Vec<Duration>) {
+    ) -> (Result<u32, LoginStop>, Vec<u64>) {
         results.reverse();
-        let attempts = RefCell::new(0usize);
-        let delays = RefCell::new(Vec::new());
-        let shutdown = CancellationToken::new();
+        let start = Instant::now();
+        let attempts = RefCell::new(Vec::new());
         let script = RefCell::new(results);
         let outcome = login_until_refused(
             || {
-                *attempts.borrow_mut() += 1;
+                attempts.borrow_mut().push(start.elapsed().as_secs());
                 let next = script
                     .borrow_mut()
                     .pop()
                     .expect("login called more often than scripted");
                 async move { next }
             },
-            |delay| {
-                delays.borrow_mut().push(delay);
-                async {}
-            },
+            &mut LoginBackoff::new(),
             cancel,
-            &shutdown,
-            |_, _| {},
+            &CancellationToken::new(),
         )
         .await;
-        (outcome, attempts.into_inner(), delays.into_inner())
+        (outcome, attempts.into_inner())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn refused_token_is_tried_once() {
-        let (outcome, attempts, delays) =
-            run(vec![Err(refused()), Ok(1)], &CancellationToken::new()).await;
+        let (outcome, attempts) = run(vec![Err(refused()), Ok(1)], &CancellationToken::new()).await;
         assert!(matches!(
             outcome,
             Err(LoginStop::Refused(CliError::SavedTokenRejected { .. }))
         ));
-        assert_eq!(attempts, 1);
-        assert!(delays.is_empty());
+        assert_eq!(attempts, [0]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn missing_token_without_terminal_is_a_refusal() {
-        let (outcome, attempts, _) = run(
+        let (outcome, attempts) = run(
             vec![Err(CliError::InteractiveAuthRequired), Ok(1)],
             &CancellationToken::new(),
         )
@@ -1403,53 +1573,49 @@ mod login_retry_tests {
             outcome,
             Err(LoginStop::Refused(CliError::InteractiveAuthRequired))
         ));
-        assert_eq!(attempts, 1);
+        assert_eq!(attempts, [0]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn network_failures_back_off_and_keep_the_job() {
-        let (outcome, attempts, delays) = run(
+        let (outcome, attempts) = run(
             vec![Err(network_error()), Err(CliError::NoCdnServers), Ok(7)],
             &CancellationToken::new(),
         )
         .await;
         assert!(matches!(outcome, Ok(7)));
-        assert_eq!(attempts, 3);
-        assert_eq!(
-            delays,
-            vec![Duration::from_secs(30), Duration::from_secs(60)]
-        );
+        assert_eq!(attempts, [0, 30, 90]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn refusal_after_network_failure_stops() {
-        let (outcome, attempts, _) = run(
+        let (outcome, attempts) = run(
             vec![Err(network_error()), Err(refused()), Ok(1)],
             &CancellationToken::new(),
         )
         .await;
         assert!(matches!(outcome, Err(LoginStop::Refused(_))));
-        assert_eq!(attempts, 2);
+        assert_eq!(attempts, [0, 30]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancelled_job_stops_retrying() {
         let cancel = CancellationToken::new();
-        cancel.cancel();
-        let (outcome, attempts, _) = run(vec![Err(network_error()), Ok(1)], &cancel).await;
+        let (login, ()) = tokio::join!(run(vec![Err(network_error()), Ok(1)], &cancel), async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            cancel.cancel();
+        });
+        let (outcome, attempts) = login;
         assert!(matches!(outcome, Err(LoginStop::Cancelled)));
-        assert_eq!(attempts, 1);
+        assert_eq!(attempts, [0]);
     }
 
-    #[test]
-    fn retry_delay_doubles_up_to_the_cap() {
-        let mut delay = LOGIN_RETRY_FIRST;
-        let mut seen = vec![delay];
-        for _ in 0..8 {
-            delay = next_login_retry(delay);
-            seen.push(delay);
-        }
-        let secs: Vec<u64> = seen.iter().map(Duration::as_secs).collect();
+    #[tokio::test(start_paused = true)]
+    async fn retry_delay_doubles_up_to_the_cap() {
+        let mut backoff = LoginBackoff::new();
+        let secs: Vec<u64> = (0..9)
+            .map(|_| backoff.failed(Instant::now()).as_secs())
+            .collect();
         assert_eq!(secs, vec![30, 60, 120, 240, 480, 960, 1800, 1800, 1800]);
     }
 
@@ -1467,7 +1633,7 @@ mod login_retry_tests {
                 args_summary: String::new(),
             });
         }
-        fail_queued_jobs(&state, LOGIN_REFUSED_EXIT).await;
+        fail_queued_jobs(&state, &JobOutcome::failed(LOGIN_REFUSED_EXIT, "refused")).await;
         assert!(state.queue.lock().await.is_empty());
         let recent: Vec<(u64, Option<i32>)> = state
             .recent
@@ -1499,13 +1665,17 @@ mod refusal_shutdown_tests {
         }
     }
 
-    async fn end_of_stream<S: tokio::io::AsyncRead + Unpin>(client: &mut S) -> i32 {
+    fn refusal() -> JobOutcome {
+        JobOutcome::failed(LOGIN_REFUSED_EXIT, "login refused")
+    }
+
+    async fn end_of_stream<S: tokio::io::AsyncRead + Unpin>(client: &mut S) -> JobOutcome {
         loop {
             match read_frame(client)
                 .await
                 .expect("frame before the socket closed")
             {
-                Frame::EndOfStream { exit_code } => return exit_code,
+                Frame::EndOfStream { exit_code, error } => return JobOutcome { exit_code, error },
                 Frame::Event(_) => continue,
                 other => panic!("unexpected frame {other:?}"),
             }
@@ -1528,9 +1698,9 @@ mod refusal_shutdown_tests {
                     stream_events(state, &mut server, Some(JobId(5)), rx).await;
                 })
             };
-            fail_queued_jobs(&state, LOGIN_REFUSED_EXIT).await;
+            fail_queued_jobs(&state, &refusal()).await;
             state.shutdown.cancel();
-            assert_eq!(end_of_stream(&mut client).await, LOGIN_REFUSED_EXIT);
+            assert_eq!(end_of_stream(&mut client).await, refusal());
             streaming.await.expect("stream task");
         }
     }
@@ -1539,12 +1709,12 @@ mod refusal_shutdown_tests {
     async fn stream_of_a_finished_job_reports_its_status_at_shutdown() {
         let state = DaemonState::new(Some("acct".into()), 1, 0);
         state.enqueue(queued(9)).await.expect("accepting");
-        fail_queued_jobs(&state, LOGIN_REFUSED_EXIT).await;
+        fail_queued_jobs(&state, &refusal()).await;
         let (mut server, mut client) = tokio::io::duplex(64 * 1024);
         let rx = state.events.subscribe();
         state.shutdown.cancel();
         stream_events(state.clone(), &mut server, Some(JobId(9)), rx).await;
-        assert_eq!(end_of_stream(&mut client).await, LOGIN_REFUSED_EXIT);
+        assert_eq!(end_of_stream(&mut client).await, refusal());
     }
 
     /// More jobs than `recent` holds: the first ones are evicted from it and
@@ -1555,13 +1725,13 @@ mod refusal_shutdown_tests {
         for id in 1..=100 {
             state.enqueue(queued(id)).await.expect("accepting");
         }
-        fail_queued_jobs(&state, LOGIN_REFUSED_EXIT).await;
+        fail_queued_jobs(&state, &refusal()).await;
         state.shutdown.cancel();
         for id in 1..=100 {
             let (mut server, mut client) = tokio::io::duplex(64 * 1024);
             let rx = state.events.subscribe();
             stream_events(state.clone(), &mut server, Some(JobId(id)), rx).await;
-            assert_eq!(end_of_stream(&mut client).await, LOGIN_REFUSED_EXIT);
+            assert_eq!(end_of_stream(&mut client).await, refusal());
         }
     }
 
@@ -1577,14 +1747,14 @@ mod refusal_shutdown_tests {
                     tokio::spawn(async move { (id, state.enqueue(queued(id)).await) })
                 })
                 .collect();
-            fail_queued_jobs(&state, LOGIN_REFUSED_EXIT).await;
+            fail_queued_jobs(&state, &refusal()).await;
             for submitter in submitters {
                 let (id, outcome) = submitter.await.expect("submit task");
                 match outcome {
                     Err(NotAccepting) => {}
                     Ok(_) => assert_eq!(
-                        state.recent_exit_code(JobId(id)).await,
-                        Some(LOGIN_REFUSED_EXIT),
+                        state.recent_outcome(JobId(id)).await,
+                        Some(refusal()),
                         "job {id} was accepted but not failed"
                     ),
                 }

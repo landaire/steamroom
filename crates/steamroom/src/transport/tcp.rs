@@ -1,4 +1,6 @@
 use super::Transport;
+use super::progress::Progress;
+use super::progress::Watched;
 use crate::connection::CmServer;
 use crate::connection::CmServerAddr;
 use crate::connection::framing;
@@ -7,18 +9,39 @@ use crate::error::Error;
 use bytes::Bytes;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
+use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
-pub struct TcpTransport {
-    reader: Mutex<tokio::io::ReadHalf<TcpStream>>,
-    writer: Mutex<tokio::io::WriteHalf<TcpStream>>,
+pub struct TcpTransport<S = TcpStream> {
+    reader: Mutex<tokio::io::ReadHalf<Watched<S>>>,
+    writer: Mutex<tokio::io::WriteHalf<Watched<S>>>,
+    progress: Arc<Progress>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> TcpTransport<S> {
+    /// VT01 framing over any byte stream.
+    pub fn from_stream(stream: S) -> Self {
+        let (stream, progress) = Watched::new(stream);
+        let (reader, writer) = tokio::io::split(stream);
+        Self {
+            reader: Mutex::new(reader),
+            writer: Mutex::new(writer),
+            progress,
+        }
+    }
 }
 
 impl TcpTransport {
     pub async fn connect(server: &CmServer) -> Result<Self, Error> {
+        super::connect_in_time(Self::open(server)).await
+    }
+
+    async fn open(server: &CmServer) -> Result<Self, Error> {
         let addr = match &server.addr {
             CmServerAddr::Resolved(addr) => *addr,
             CmServerAddr::Dns { host, port } => {
@@ -34,15 +57,14 @@ impl TcpTransport {
             .await
             .map_err(ConnectionError::Io)?;
 
-        let (reader, writer) = tokio::io::split(stream);
-        Ok(Self {
-            reader: Mutex::new(reader),
-            writer: Mutex::new(writer),
-        })
+        Ok(Self::from_stream(stream))
     }
 }
 
-impl Transport for TcpTransport {
+impl<S> Transport for TcpTransport<S>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
     fn send(
         &self,
         payload: &[u8],
@@ -66,7 +88,7 @@ impl Transport for TcpTransport {
     }
 
     fn recv(&self) -> Pin<Box<dyn std::future::Future<Output = Result<Bytes, Error>> + Send + '_>> {
-        Box::pin(async move {
+        Box::pin(self.progress.watch(async move {
             let mut reader = self.reader.lock().await;
             let mut header = [0u8; 8];
             tracing::trace!("tcp recv: waiting for header...");
@@ -89,6 +111,10 @@ impl Transport for TcpTransport {
                 .await
                 .map_err(|_| ConnectionError::Disconnected)?;
             Ok(Bytes::from(payload))
-        })
+        }))
+    }
+
+    fn last_progress(&self) -> Option<tokio::time::Instant> {
+        self.progress.last()
     }
 }

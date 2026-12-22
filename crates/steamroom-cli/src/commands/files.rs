@@ -4,6 +4,7 @@
 use crate::cli::FilesArgs;
 use crate::cli::OutputFormat;
 use crate::commands::shared::decompress_manifest;
+use crate::commands::shared::download_manifest;
 use crate::commands::shared::fetch_app_details;
 use crate::commands::shared::fmt_size;
 use crate::commands::shared::fmt_timestamp;
@@ -90,9 +91,8 @@ pub async fn run_files(
         }
         let cdn_pool = steamroom::cdn::CdnServerPool::new(cdn_servers);
         let cdn = CdnClient::new().map_err(CliError::Steam)?;
-        let manifest_data = cdn
-            .download_manifest_pooled(&cdn_pool, depot_id, manifest_id, request_code, None)
-            .await?;
+        let manifest_data =
+            download_manifest(&cdn, &cdn_pool, depot_id, manifest_id, request_code, None).await?;
         let manifest_bytes = decompress_manifest(&manifest_data)?;
         let mut m = DepotManifest::parse(&manifest_bytes)?;
         if m.filenames_encrypted && !args.raw {

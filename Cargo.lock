@@ -3138,6 +3138,7 @@ name = "steamroom-cli"
 version = "0.3.0"
 dependencies = [
  "base64",
+ "bytes",
  "clap",
  "crossterm",
  "dirs-next",
@@ -3159,6 +3160,7 @@ dependencies = [
  "steamroom",
  "steamroom-client",
  "tabled",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",

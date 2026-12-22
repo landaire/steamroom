@@ -16,6 +16,10 @@ pub enum ErrorKind {
 
 #[derive(Archive, Serialize, Deserialize, Debug, Clone)]
 #[rkyv(derive(Debug))]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a connection carries one response, so its size does not matter"
+)]
 pub enum Response {
     /// Job submission accepted. `position` is its queue index.
     JobAccepted { job_id: JobId, position: u32 },

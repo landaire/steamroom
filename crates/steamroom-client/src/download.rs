@@ -47,7 +47,7 @@ pub enum DownloadError {
     #[error("chunk: {0}")]
     Chunk(#[from] chunk::ChunkError),
 
-    #[error("fetch chunk")]
+    #[error("fetch chunk: {source}")]
     Fetch {
         #[source]
         source: BoxError,

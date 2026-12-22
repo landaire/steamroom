@@ -9,6 +9,17 @@ pub struct CdnServer {
 }
 
 impl CdnServer {
+    /// A server reached over plain HTTP, such as a local cache or a test.
+    pub fn http(host: impl Into<String>, port: u16) -> Self {
+        let host = host.into();
+        Self {
+            vhost: host.clone(),
+            host,
+            port,
+            https: false,
+        }
+    }
+
     pub fn build_url(&self, path: &str, cdn_auth_token: Option<&str>) -> String {
         let scheme = if self.https { "https" } else { "http" };
         let base = format!("{scheme}://{}:{}{path}", self.host, self.port);

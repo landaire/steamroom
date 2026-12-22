@@ -4,6 +4,7 @@
 use crate::cli::SaveManifestArgs;
 use crate::commands::shared::BranchUnlocks;
 use crate::commands::shared::decompress_manifest;
+use crate::commands::shared::download_manifest;
 use crate::commands::shared::fetch_app_details;
 use crate::errors::CliError;
 use crate::sink::JobSink;
@@ -52,6 +53,8 @@ pub async fn run_save_manifest(
     {
         Ok(Some(code)) => code,
         Ok(None) => 0,
+        // Going on would report the CDN's refusal instead of the dead session.
+        Err(e) if client.session_end().is_some() => return Err(e.into()),
         Err(e) => {
             debug!("manifest request code failed ({e}), trying without");
             0
@@ -63,6 +66,7 @@ pub async fn run_save_manifest(
         .await
     {
         Ok(t) => t.token,
+        Err(e) if client.session_end().is_some() => return Err(e.into()),
         Err(e) => {
             debug!("CDN auth token failed ({e}), continuing without");
             None
@@ -72,15 +76,15 @@ pub async fn run_save_manifest(
     let cdn = CdnClient::new().map_err(CliError::Steam)?;
     let cdn_pool = steamroom::cdn::CdnServerPool::new(cdn_servers.clone());
     info!("downloading manifest...");
-    let raw = cdn
-        .download_manifest_pooled(
-            &cdn_pool,
-            depot_id,
-            manifest_id,
-            request_code,
-            cdn_auth_token.as_deref(),
-        )
-        .await?;
+    let raw = download_manifest(
+        &cdn,
+        &cdn_pool,
+        depot_id,
+        manifest_id,
+        request_code,
+        cdn_auth_token.as_deref(),
+    )
+    .await?;
     let decompressed = decompress_manifest(&raw)?;
 
     std::fs::create_dir_all(&args.output)?;

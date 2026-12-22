@@ -18,8 +18,22 @@ pub enum CliError {
     #[error("chunk processing failed: {0}")]
     Chunk(#[from] steamroom::depot::chunk::ChunkError),
 
-    #[error("download failed: {0}")]
-    Download(steamroom_client::download::DownloadReport),
+    #[error("downloading depot {depot}, manifest {manifest} failed: {report}")]
+    Download {
+        depot: steamroom::depot::DepotId,
+        manifest: steamroom::depot::ManifestId,
+        report: steamroom_client::download::DownloadReport,
+    },
+
+    #[error(
+        "downloading manifest {manifest} of depot {depot} failed on every CDN server: {}",
+        display_steam_error(.source)
+    )]
+    ManifestDownload {
+        depot: steamroom::depot::DepotId,
+        manifest: steamroom::depot::ManifestId,
+        source: steamroom::error::Error,
+    },
 
     #[error("download job misconfigured: {0}")]
     Build(#[from] steamroom_client::download::BuildError),
@@ -143,6 +157,17 @@ pub enum CliError {
 
     #[error("daemon returned error: {0}")]
     DaemonError(String),
+
+    #[error("job panicked: {0}")]
+    JobPanicked(String),
+
+    /// A job the daemon ran for this command did not succeed.
+    #[error("{}", display_job_failure(*.job_id, *.exit_code, .error.as_deref()))]
+    JobFailed {
+        job_id: crate::daemon::proto::JobId,
+        exit_code: i32,
+        error: Option<String>,
+    },
 }
 
 /// Exit status when the account needs an operator: Steam refused the saved
@@ -156,8 +181,20 @@ impl CliError {
             Self::SavedTokenRejected { .. }
             | Self::InteractiveAuthRequired
             | Self::DaemonLoginRefused => LOGIN_REFUSED_EXIT,
+            Self::JobFailed { exit_code, .. } => *exit_code,
             _ => 1,
         }
+    }
+
+    /// True when a call failed because the Steam session is over, not
+    /// because of what Steam answered.
+    pub fn is_session_ended(&self) -> bool {
+        matches!(
+            self,
+            Self::Steam(steamroom::error::Error::Connection(
+                steamroom::error::ConnectionError::SessionEnded(_)
+            ))
+        )
     }
 
     /// True when retrying the same login cannot succeed without an operator.
@@ -172,9 +209,14 @@ impl From<steamroom::error::ConnectionError> for CliError {
     }
 }
 
-impl From<steamroom_client::download::DownloadReport> for CliError {
-    fn from(e: steamroom_client::download::DownloadReport) -> Self {
-        Self::Download(e)
+fn display_job_failure(
+    job_id: crate::daemon::proto::JobId,
+    exit_code: i32,
+    error: Option<&str>,
+) -> String {
+    match error {
+        Some(error) => error.to_string(),
+        None => format!("job {job_id} ended with status {exit_code} and no reason recorded"),
     }
 }
 

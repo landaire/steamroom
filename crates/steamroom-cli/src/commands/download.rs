@@ -10,6 +10,7 @@
 
 use crate::cli::DownloadArgs;
 use crate::commands::shared::decompress_manifest;
+use crate::commands::shared::download_manifest;
 use crate::commands::shared::fetch_app_details;
 use crate::commands::shared::fmt_size;
 use crate::commands::shared::unlock_branches;
@@ -113,6 +114,8 @@ pub async fn run_download(
     {
         Ok(Some(code)) => code,
         Ok(None) => 0,
+        // Going on would report the CDN's refusal instead of the dead session.
+        Err(e) if client.session_end().is_some() => return Err(e.into()),
         Err(e) => {
             debug!("manifest request code failed ({e}), trying without");
             0
@@ -125,6 +128,7 @@ pub async fn run_download(
         .await
     {
         Ok(t) => t.token,
+        Err(e) if client.session_end().is_some() => return Err(e.into()),
         Err(e) => {
             debug!("CDN auth token request failed ({e}), continuing without");
             None
@@ -144,15 +148,15 @@ pub async fn run_download(
         (cached, raw)
     } else {
         info!("downloading manifest...");
-        let raw = cdn
-            .download_manifest_pooled(
-                &cdn_pool,
-                depot_id,
-                manifest_id,
-                request_code,
-                cdn_auth_token.as_deref(),
-            )
-            .await?;
+        let raw = download_manifest(
+            &cdn,
+            &cdn_pool,
+            depot_id,
+            manifest_id,
+            request_code,
+            cdn_auth_token.as_deref(),
+        )
+        .await?;
         let decompressed = decompress_manifest(&raw)?;
         let _ = manifest_cache.save(depot_id, manifest_id, &decompressed, &raw);
         (decompressed, Some(raw.to_vec()))
@@ -278,7 +282,11 @@ pub async fn run_download(
         let download_fut = job.download(&manifest, std::sync::Arc::new(fetcher));
         tokio::pin!(download_fut);
         tokio::select! {
-            res = &mut download_fut => Some(res.map_err(CliError::Download)),
+            res = &mut download_fut => Some(res.map_err(|report| CliError::Download {
+                depot: depot_id,
+                manifest: manifest_id,
+                report,
+            })),
             _ = cancel.cancelled() => None,
         }
     };

@@ -16,6 +16,10 @@ pub struct JobRecord {
     pub started_at: Option<u64>,
     pub finished_at: Option<u64>,
     pub exit_code: Option<i32>,
+    /// Why a finished job did not succeed. Missing in the history files of
+    /// protocol version 2.
+    #[serde(default)]
+    pub error: Option<String>,
     pub progress: Option<ProgressUpdate>,
 }
 

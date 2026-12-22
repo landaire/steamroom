@@ -47,4 +47,8 @@ impl Transport for ReplayTransport {
                 .ok_or_else(|| ConnectionError::Disconnected.into())
         })
     }
+
+    fn is_live(&self) -> bool {
+        false
+    }
 }

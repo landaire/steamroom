@@ -265,7 +265,23 @@ CM discovery, handshake, and logon round trip, so repeated commands run faster.
 The daemon authenticates either at launch, when `daemon start` is given auth flags, or
 lazily on its first job, when started without them (using an auto-detected saved token, or
 anonymous). It serves one account for its lifetime; to switch accounts, stop and restart
-it. It reconnects if the CM connection drops.
+it.
+
+The daemon keeps its session alive while idle. When Steam ends the session anyway, the
+daemon logs it and logs in again with the next job. A job that finds the session dead
+before Steam answered any of its requests runs once more on the new session; a job Steam
+did answer fails instead. A request Steam leaves unanswered for 10 seconds ends the
+session too, unless a large answer is still coming in. When Steam refuses the login, the
+daemon fails all jobs and exits with status 77.
+
+Failed logins, and logins whose session does not last, are kept apart by a wait that grows
+from 30 seconds to 30 minutes. It starts over after a session that answered a job and
+stayed up for 30 minutes. A job that needs a login waits until then; `local-info` and
+`files --manifest-file` need none.
+
+A failed job is logged as an error with its job id. The client prints the same error and
+exits with the job's status. After an upgrade, restart the daemon: a client and a daemon
+of different protocol versions refuse to talk to each other.
 
 ```bash
 # Start a daemon. With auth flags it logs in now; without them it logs in

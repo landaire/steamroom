@@ -12,6 +12,32 @@ use crate::depot::DepotId;
 use crate::depot::ManifestId;
 use crate::error::Error;
 use bytes::Bytes;
+use std::time::Duration;
+
+/// How long a CDN server may be silent. There is no limit on a whole
+/// download: a slow one goes on for as long as data keeps coming.
+#[derive(Clone, Copy, Debug)]
+pub struct CdnTimeouts {
+    /// Opening the connection.
+    pub connect: Duration,
+    /// From the request to the response headers, including the connection,
+    /// and between two pieces of the body.
+    pub read: Duration,
+}
+
+impl Default for CdnTimeouts {
+    /// `read` is the `RequestTimeout` of SteamKit's CDN client, which covers
+    /// the same time up to the headers. SteamKit then gives the whole body 60
+    /// seconds; here every pause in it gets the 10 seconds instead, so a
+    /// large manifest on a slow line is not cut. `connect` is SteamKit's
+    /// default `ConnectionTimeout`.
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(5),
+            read: Duration::from_secs(10),
+        }
+    }
+}
 
 /// HTTP client for downloading manifests and chunks from Steam's CDN.
 /// Validates response status codes and parses `Retry-After` headers.
@@ -23,8 +49,16 @@ pub struct CdnClient {
 
 impl CdnClient {
     pub fn new() -> Result<Self, Error> {
+        Self::with_timeouts(CdnTimeouts::default())
+    }
+
+    pub fn with_timeouts(timeouts: CdnTimeouts) -> Result<Self, Error> {
         crate::tls::ensure_crypto_provider();
-        let client = reqwest::Client::builder().build().map_err(Error::Http)?;
+        let client = reqwest::Client::builder()
+            .connect_timeout(timeouts.connect)
+            .read_timeout(timeouts.read)
+            .build()
+            .map_err(Error::Http)?;
         Ok(Self {
             client,
             lancache_ip: None,
@@ -53,8 +87,7 @@ impl CdnClient {
             depot_id.0, manifest_id.0, request_code
         );
         let url = self.build_url(server, &path, cdn_auth_token);
-        let resp = self.build_request(server, &url).send().await?;
-        Self::check_response(resp).await
+        self.fetch(server, &url).await
     }
 
     pub async fn download_chunk(
@@ -66,8 +99,22 @@ impl CdnClient {
     ) -> Result<Bytes, Error> {
         let path = format!("/depot/{}/chunk/{}", depot_id.0, chunk_id);
         let url = self.build_url(server, &path, cdn_auth_token);
-        let resp = self.build_request(server, &url).send().await?;
-        Self::check_response(resp).await
+        self.fetch(server, &url).await
+    }
+
+    async fn fetch(&self, server: &CdnServer, url: &str) -> Result<Bytes, Error> {
+        let response = async {
+            let resp = self.build_request(server, url).send().await?;
+            Self::check_response(resp).await
+        };
+        response.await.map_err(|e| match e {
+            Error::Http(e) if e.is_timeout() => Error::CdnTimeout {
+                host: server.host.clone(),
+            },
+            // The URL carries the CDN auth token, and errors get logged.
+            Error::Http(e) => Error::Http(e.without_url()),
+            e => e,
+        })
     }
 
     /// Download a manifest with CDN pool rotation and fallback. Picks a server
@@ -172,13 +219,70 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
-    fn http_server(host: &str, port: u16) -> CdnServer {
-        CdnServer {
-            host: host.to_string(),
-            port,
-            https: false,
-            vhost: host.to_string(),
-        }
+    /// Long enough for a busy CI machine to get a write through in time.
+    const READ_TIMEOUT: Duration = Duration::from_secs(1);
+
+    fn impatient_client() -> CdnClient {
+        CdnClient::with_timeouts(CdnTimeouts {
+            connect: Duration::from_secs(5),
+            read: READ_TIMEOUT,
+        })
+        .unwrap()
+    }
+
+    /// A server that takes the connection and never answers. The system
+    /// accepts connections for a listener by itself.
+    async fn silent_server() -> (TcpListener, CdnServer) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, CdnServer::http("127.0.0.1", port))
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_times_out() {
+        let (_listener, silent) = silent_server().await;
+        let err = impatient_client()
+            .download_chunk(&silent, DepotId(1), &ChunkId([0; 20]), Some("?token=x"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::CdnTimeout { host } if host == "127.0.0.1"),
+            "{err:?}"
+        );
+    }
+
+    /// The timeout is per read, so a body that takes three times as long
+    /// arrives whole.
+    #[tokio::test]
+    async fn a_slow_but_steady_server_is_not_cut_off() {
+        const PIECES: usize = 15;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {PIECES}\r\n\r\n");
+            sock.write_all(head.as_bytes()).await.unwrap();
+            for _ in 0..PIECES {
+                tokio::time::sleep(READ_TIMEOUT / 5).await;
+                sock.write_all(b"x").await.unwrap();
+            }
+        });
+
+        let start = std::time::Instant::now();
+        let body = impatient_client()
+            .download_manifest(
+                &CdnServer::http("127.0.0.1", port),
+                DepotId(1),
+                ManifestId(2),
+                3,
+                None,
+            )
+            .await
+            .expect("data kept coming");
+        assert_eq!(body.len(), PIECES);
+        assert!(start.elapsed() > READ_TIMEOUT * 2);
     }
 
     /// Regression: Steam's directory lists internal hosts (e.g. `*.valve.org`,
@@ -212,8 +316,8 @@ mod tests {
 
         // Dead server first, mirroring the load=0 internal host that sorts first.
         let pool = CdnServerPool::new(vec![
-            http_server("127.0.0.1", dead_port),
-            http_server("127.0.0.1", good_port),
+            CdnServer::http("127.0.0.1", dead_port),
+            CdnServer::http("127.0.0.1", good_port),
         ]);
 
         let cdn = CdnClient::new().unwrap();

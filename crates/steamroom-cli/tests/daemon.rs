@@ -138,6 +138,7 @@ async fn attach_finished_job_replays_buffered_events() {
         started_at: Some(0),
         finished_at: Some(1),
         exit_code: Some(0),
+        error: None,
         progress: None,
     });
 
@@ -167,7 +168,7 @@ async fn attach_finished_job_replays_buffered_events() {
                 saw_finished = true;
             }
             Frame::Event(_) => {}
-            Frame::EndOfStream { exit_code } => break exit_code,
+            Frame::EndOfStream { exit_code, .. } => break exit_code,
             other => panic!("unexpected: {other:?}"),
         }
     };

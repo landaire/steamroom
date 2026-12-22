@@ -6,6 +6,7 @@
 
 use crate::cli::WorkshopArgs;
 use crate::commands::shared::decompress_manifest;
+use crate::commands::shared::download_manifest;
 use crate::commands::shared::fmt_size;
 use crate::download as direct_progress;
 use crate::errors::CliError;
@@ -79,9 +80,8 @@ pub async fn run_workshop(
         .await?
         .unwrap_or(0);
 
-    let manifest_data = cdn
-        .download_manifest_pooled(&cdn_pool, depot_id, manifest_id, request_code, None)
-        .await?;
+    let manifest_data =
+        download_manifest(&cdn, &cdn_pool, depot_id, manifest_id, request_code, None).await?;
     let manifest_bytes = decompress_manifest(&manifest_data)?;
     let mut manifest = DepotManifest::parse(&manifest_bytes)?;
     if manifest.filenames_encrypted {
@@ -115,7 +115,11 @@ pub async fn run_workshop(
         let download_fut = job.download(&manifest, std::sync::Arc::new(fetcher));
         tokio::pin!(download_fut);
         tokio::select! {
-            res = &mut download_fut => Some(res.map_err(CliError::Download)),
+            res = &mut download_fut => Some(res.map_err(|report| CliError::Download {
+                depot: depot_id,
+                manifest: manifest_id,
+                report,
+            })),
             // Dropping the future aborts the orchestration. Spawned chunk-fetch
             // tasks held inside DepotJob may continue until their next yield
             // point.

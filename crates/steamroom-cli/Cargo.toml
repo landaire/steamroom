@@ -54,11 +54,16 @@ interprocess = { workspace = true }
 rkyv = { workspace = true }
 tabled = { workspace = true }
 futures = { workspace = true }
+bytes = { workspace = true }
 tokio-util = { workspace = true }
 
 # Gated behind the `tui` feature.
 crossterm = { workspace = true, optional = true }
 ratatui = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

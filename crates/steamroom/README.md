@@ -5,6 +5,7 @@ Rust library implementing the Steam client protocol for depot downloading, manif
 ## What's in this crate
 
 - **Connection & auth** -- Connect to Steam CM servers over TCP or WebSocket, encrypt sessions, authenticate via credentials or QR code
+- **Session upkeep** -- A logged-in client sends the heartbeats Steam asks for and reports the end of its session (`closed`, `session_end`) for as long as its tokio runtime runs
 - **Depot manifests** -- Parse and decrypt Steam depot manifests, list files, extract chunk metadata
 - **Chunk processing** -- Decrypt and decompress depot chunks (AES-256-CBC, Valve LZMA, Valve zstd, zip)
 - **CDN** -- Download manifests and chunks from Steam's CDN with server pool rotation and rate-limit handling

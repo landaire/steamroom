@@ -10,6 +10,8 @@ pub struct EMsg(pub u32);
 impl EMsg {
     pub const INVALID: Self = Self(0);
     pub const MULTI: Self = Self(1);
+    pub const DEST_JOB_FAILED: Self = Self(113);
+    pub const JOB_HEARTBEAT: Self = Self(123);
     pub const SERVICE_METHOD: Self = Self(146);
     pub const SERVICE_METHOD_RESPONSE: Self = Self(147);
     pub const SERVICE_METHOD_CALL_FROM_CLIENT: Self = Self(151);

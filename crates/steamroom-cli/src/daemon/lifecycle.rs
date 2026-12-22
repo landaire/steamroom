@@ -103,14 +103,28 @@ pub async fn load_recent_history(state: &DaemonState) {
     let Ok(data) = std::fs::read_to_string(&path) else {
         return;
     };
-    let Ok(records) = serde_json::from_str::<Vec<crate::daemon::proto::JobRecord>>(&data) else {
-        tracing::warn!("recent history at {} is corrupt; ignoring", path.display());
-        return;
-    };
+    if let Err(e) = restore_history(state, &data).await {
+        tracing::warn!(
+            "recent history at {} is corrupt; ignoring: {e}",
+            path.display()
+        );
+    }
+}
+
+async fn restore_history(state: &DaemonState, data: &str) -> Result<(), serde_json::Error> {
+    let records: Vec<crate::daemon::proto::JobRecord> = serde_json::from_str(data)?;
+    // Continue the numbering, so an id in the log, in `status`, and in
+    // `attach` names one job across restarts.
+    if let Some(last) = records.iter().map(|r| r.job_id.0).max() {
+        state
+            .next_job_id
+            .fetch_max(last + 1, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut recent = state.recent.lock().await;
     for r in records {
         recent.push(r);
     }
+    Ok(())
 }
 
 /// Snapshot the recent ring to disk. Best-effort: any I/O failure is
@@ -471,6 +485,7 @@ pub async fn serve_resumed(encoded_auth: String, _cli: Cli) -> Result<(), CliErr
         h.abort();
         let _ = h.await;
     }
+    crate::daemon::server::fail_unfinished_jobs(&state).await;
     // Shutdown is cancelled, so every stream writes its EndOfStream (the
     // recorded status of a finished job) and returns; a client that stopped
     // reading must not hold the daemon up.
@@ -498,6 +513,33 @@ fn unix_now_lifecycle() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use crate::daemon::proto::JobId;
+
+    /// A `recent.json` written by a daemon of protocol version 2.
+    const VERSION_2: &str = r#"[
+        {"job_id":171,"kind":"SaveManifest","args_summary":"save-manifest app=221100 depot=221101",
+         "priority":false,"submitted_at":1797979477,"started_at":1797979477,
+         "finished_at":1797979478,"exit_code":1,"progress":null},
+        {"job_id":172,"kind":"Info","args_summary":"info app=480","priority":false,
+         "submitted_at":1797979481,"started_at":1797979481,"finished_at":1797979482,
+         "exit_code":0,"progress":null}
+    ]"#;
+
+    #[tokio::test]
+    async fn job_ids_go_on_after_an_upgrade_from_version_2() {
+        let state = DaemonState::new(None, 1, 0);
+        restore_history(&state, VERSION_2).await.expect("readable");
+
+        let failed = state.recent_outcome(JobId(171)).await.expect("restored");
+        assert_eq!(failed.exit_code, 1);
+        assert_eq!(failed.error, None);
+        assert_eq!(state.allocate_job_id(), JobId(173));
+    }
 }
 
 // `from_raw` takes a wait status on Unix and a plain exit code on Windows.

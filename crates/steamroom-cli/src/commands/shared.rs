@@ -43,17 +43,19 @@ pub fn is_interactive() -> bool {
     INTERACTIVE.get().copied().unwrap_or(false)
 }
 
-/// Crates whose tracing output is first-party. Everything else is
-/// silenced by [`log_filter`] unless `RUST_LOG` opts it back in.
-const FIRST_PARTY_CRATES: [&str; 4] = [
+/// Tracing targets that are first-party: this repository's crates and the
+/// log lines a daemon forwards. Everything else is silenced by
+/// [`log_filter`] unless `RUST_LOG` opts it back in.
+const FIRST_PARTY_TARGETS: [&str; 5] = [
     "steamroom",
     "steamroom_client",
     "steamroom_ffi",
     "steamroom_cli",
+    crate::daemon::client::FORWARDED_LOG_TARGET,
 ];
 
 /// Build the tracing filter layer. When `RUST_LOG` is set it is honored
-/// verbatim; otherwise logging is restricted to the first-party crates at
+/// verbatim; otherwise logging is restricted to the first-party targets at
 /// `level` and every other crate (h2, hyper, reqwest, tokio, ...) is
 /// silenced. The default branch is a typed [`Targets`] filter rather than
 /// a parsed directive string. Boxed so both branches share one type at
@@ -71,8 +73,8 @@ where
         return env.boxed();
     }
     let mut targets = tracing_subscriber::filter::Targets::new();
-    for krate in FIRST_PARTY_CRATES {
-        targets = targets.with_target(krate, level);
+    for target in FIRST_PARTY_TARGETS {
+        targets = targets.with_target(target, level);
     }
     targets.boxed()
 }
@@ -342,6 +344,24 @@ pub async fn fetch_app_details(
     Ok(details)
 }
 
+/// Download a manifest from the first server in `pool` that has it.
+pub async fn download_manifest(
+    cdn: &CdnClient,
+    pool: &steamroom::cdn::CdnServerPool,
+    depot: DepotId,
+    manifest: ManifestId,
+    request_code: u64,
+    cdn_auth_token: Option<&str>,
+) -> Result<bytes::Bytes, CliError> {
+    cdn.download_manifest_pooled(pool, depot, manifest, request_code, cdn_auth_token)
+        .await
+        .map_err(|source| CliError::ManifestDownload {
+            depot,
+            manifest,
+            source,
+        })
+}
+
 pub async fn fetch_manifest(
     client: &SteamClient<LoggedIn>,
     app_id: AppId,
@@ -361,9 +381,8 @@ pub async fn fetch_manifest(
     }
     let cdn_pool = steamroom::cdn::CdnServerPool::new(cdn_servers);
     let cdn = CdnClient::new().map_err(CliError::Steam)?;
-    let manifest_data = cdn
-        .download_manifest_pooled(&cdn_pool, depot_id, manifest_id, request_code, None)
-        .await?;
+    let manifest_data =
+        download_manifest(&cdn, &cdn_pool, depot_id, manifest_id, request_code, None).await?;
     let manifest_bytes = decompress_manifest(&manifest_data)?;
     let mut manifest = DepotManifest::parse(&manifest_bytes)?;
     if manifest.filenames_encrypted {

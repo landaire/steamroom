@@ -53,7 +53,9 @@ fn main() {
         };
         tracing_subscriber::registry()
             .with(commands::shared::log_filter(level))
-            .with(tracing_subscriber::fmt::layer())
+            // Not stdout: `--format json` output has to stay readable when a
+            // command or the daemon logs a warning.
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
             .init();
     }
 

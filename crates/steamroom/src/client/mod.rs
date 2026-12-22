@@ -1,9 +1,17 @@
+mod answer;
 /// Client message construction and header encoding.
 pub mod msg;
 /// Multi-message unpacking (gzip-compressed message batches).
 pub mod multi;
+mod session;
 
+pub use self::session::SessionEnd;
+
+pub(crate) use self::answer::CALL_TIMEOUT;
+use self::answer::Echo;
+use self::answer::Expected;
 use self::msg::ClientMsg;
+use self::session::Session;
 use crate::apps::AccessToken;
 use crate::apps::AppInfo;
 use crate::apps::BranchPasswordHash;
@@ -36,8 +44,12 @@ use crate::messages::RawEMsg;
 use crate::transport::Transport;
 use bytes::Bytes;
 use prost::Message;
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -46,12 +58,25 @@ use tracing::trace;
 
 pub const PROTOCOL_VERSION: u32 = 65581;
 
-struct ClientInner {
+/// The connection and the identifiers every message on it carries.
+struct Link {
     transport: Box<dyn Transport>,
     cipher: OnceLock<crate::connection::encryption::SessionCipher>,
     steam_id: AtomicU64,
     session_id: AtomicI32,
+    logged_in: AtomicBool,
+}
+
+struct ClientInner {
+    link: Arc<Link>,
     source_job_id: AtomicU64,
+    answered_calls: AtomicU64,
+    /// The rest of a `MULTI` read by a call on a replayed connection, which
+    /// has no session task.
+    unread: Mutex<VecDeque<IncomingMsg>>,
+    /// The reader of a live connection, started by the hello. Dropped with
+    /// the last clone of the client, which stops its task.
+    session: OnceLock<Session>,
 }
 
 pub struct SteamClient<S: Clone> {
@@ -104,13 +129,7 @@ impl SteamClient<Disconnected> {
         transport: T,
     ) -> Result<(SteamClient<Connected>, async_channel::Receiver<IncomingMsg>), Error> {
         let (_tx, rx) = async_channel::unbounded();
-        let inner = Arc::new(ClientInner {
-            transport: Box::new(transport),
-            cipher: OnceLock::new(),
-            steam_id: AtomicU64::new(0),
-            session_id: AtomicI32::new(0),
-            source_job_id: AtomicU64::new(1),
-        });
+        let inner = Arc::new(ClientInner::new(transport));
 
         Ok((
             SteamClient {
@@ -127,13 +146,7 @@ impl SteamClient<Disconnected> {
         transport: T,
     ) -> Result<(SteamClient<Encrypted>, async_channel::Receiver<IncomingMsg>), Error> {
         let (_tx, rx) = async_channel::unbounded();
-        let inner = Arc::new(ClientInner {
-            transport: Box::new(transport),
-            cipher: OnceLock::new(),
-            steam_id: AtomicU64::new(0),
-            session_id: AtomicI32::new(0),
-            source_job_id: AtomicU64::new(1),
-        });
+        let inner = Arc::new(ClientInner::new(transport));
 
         Ok((
             SteamClient {
@@ -148,8 +161,9 @@ impl SteamClient<Disconnected> {
 impl SteamClient<Connected> {
     pub async fn encrypt(self) -> Result<SteamClient<Encrypted>, Error> {
         debug!("waiting for ChannelEncryptRequest...");
+        let link = &self.inner.link;
         // Wait for ChannelEncryptRequest
-        let data = self.inner.transport.recv().await?;
+        let data = link.in_time(link.transport.recv()).await?;
         debug!("received {} bytes", data.len());
         let parsed = header::PacketHeader::parse(&data)?;
         let (emsg, body) = match parsed {
@@ -205,10 +219,10 @@ impl SteamClient<Connected> {
             packet.len(),
             &packet[..std::cmp::min(64, packet.len())]
         );
-        self.inner.transport.send(&packet).await?;
+        link.in_time(link.transport.send(&packet)).await?;
 
         // Wait for ChannelEncryptResult
-        let data = self.inner.transport.recv().await?;
+        let data = link.in_time(link.transport.recv()).await?;
         let parsed = header::PacketHeader::parse(&data)?;
         let (emsg, body) = match parsed {
             PacketHeader::Simple { header, body } => (header.emsg, body),
@@ -231,7 +245,7 @@ impl SteamClient<Connected> {
 
         // Store the session cipher
         let cipher = crate::connection::encryption::SessionCipher::new(session_key);
-        let _ = self.inner.cipher.set(cipher);
+        let _ = link.cipher.set(cipher);
 
         debug!("encryption handshake complete");
         Ok(SteamClient {
@@ -241,8 +255,49 @@ impl SteamClient<Connected> {
     }
 }
 
-impl ClientInner {
-    async fn send_raw(&self, msg: &ClientMsg<'_>) -> Result<(), Error> {
+impl Link {
+    /// The runtime to wait on for Steam. None on a replayed connection, which
+    /// nobody can leave waiting. Timers and tasks panic outside a runtime.
+    fn runtime(&self) -> Result<Option<tokio::runtime::Handle>, Error> {
+        if !self.transport.is_live() {
+            return Ok(None);
+        }
+        let handle = tokio::runtime::Handle::try_current();
+        Ok(Some(handle.map_err(|_| ConnectionError::NoRuntime)?))
+    }
+
+    /// Give up on a step of the handshake that takes too long.
+    async fn in_time<T>(&self, step: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+        match self.runtime()? {
+            Some(_) => tokio::time::timeout(CALL_TIMEOUT, step)
+                .await
+                .map_err(|_| ConnectionError::NoAnswer)?,
+            None => step.await,
+        }
+    }
+
+    fn is_logged_in(&self) -> bool {
+        self.logged_in.load(Ordering::Relaxed)
+    }
+
+    /// Take over what a successful logon response says about the session.
+    fn logged_on(&self, msg: &IncomingMsg) -> Option<generated::CMsgClientLogonResponse> {
+        let resp = generated::CMsgClientLogonResponse::decode_checked(&msg.body).ok()?;
+        if let Some(steam_id) = msg.header.steamid {
+            self.steam_id.store(steam_id, Ordering::Relaxed);
+        }
+        if let Some(session_id) = msg.header.client_sessionid {
+            self.session_id.store(session_id, Ordering::Relaxed);
+        }
+        self.logged_in.store(true, Ordering::Relaxed);
+        debug!(
+            "logged in, steamid={}",
+            self.steam_id.load(Ordering::Relaxed)
+        );
+        Some(resp)
+    }
+
+    async fn send(&self, msg: &ClientMsg<'_>) -> Result<(), Error> {
         let data = msg.to_bytes();
         if let Some(cipher) = self.cipher.get() {
             let encrypted = cipher.encrypt(&data);
@@ -252,16 +307,125 @@ impl ClientInner {
         }
     }
 
-    async fn recv_raw(&self) -> Result<IncomingMsg, Error> {
+    /// Receive one decrypted packet. Its messages come from [`unpack`].
+    async fn recv(&self) -> Result<Bytes, Error> {
         let raw = self.transport.recv().await?;
-        let data = if let Some(cipher) = self.cipher.get() {
-            cipher
+        match self.cipher.get() {
+            Some(cipher) => Ok(cipher
                 .decrypt(&raw)
                 .map_err(|_| ConnectionError::EncryptionFailed)?
-        } else {
-            raw.to_vec()
+                .into()),
+            None => Ok(raw),
+        }
+    }
+
+    /// A message carrying the logged-in session's identifiers.
+    fn message<'a>(&self, emsg: EMsg, body: &'a [u8]) -> ClientMsg<'a> {
+        let mut msg = ClientMsg::with_body(emsg, body);
+        msg.header.steamid = Some(self.steam_id.load(Ordering::Relaxed));
+        msg.header.client_sessionid = Some(self.session_id.load(Ordering::Relaxed));
+        msg
+    }
+}
+
+impl ClientInner {
+    fn new(transport: impl Transport) -> Self {
+        Self {
+            link: Arc::new(Link {
+                transport: Box::new(transport),
+                cipher: OnceLock::new(),
+                steam_id: AtomicU64::new(0),
+                session_id: AtomicI32::new(0),
+                logged_in: AtomicBool::new(false),
+            }),
+            source_job_id: AtomicU64::new(1),
+            answered_calls: AtomicU64::new(0),
+            unread: Mutex::new(VecDeque::new()),
+            session: OnceLock::new(),
+        }
+    }
+
+    fn unread(&self) -> MutexGuard<'_, VecDeque<IncomingMsg>> {
+        self.unread.lock().expect("no code panics under this lock")
+    }
+
+    async fn send(&self, msg: &ClientMsg<'_>) -> Result<(), Error> {
+        match self.session.get() {
+            Some(session) => session.send(msg).await,
+            None => self.link.send(msg).await,
+        }
+    }
+
+    async fn recv(&self) -> Result<IncomingMsg, Error> {
+        if let Some(session) = self.session.get() {
+            return session.recv().await;
+        }
+        loop {
+            if let Some(msg) = self.unread().pop_front() {
+                return Ok(msg);
+            }
+            let packet = self.link.recv().await?;
+            let messages = unpack(&packet)?.collect::<Result<Vec<_>, _>>()?;
+            self.unread().extend(messages);
+        }
+    }
+
+    /// Send `msg` as a job and wait for its answer, a message of the kind
+    /// `answer`.
+    async fn request(
+        &self,
+        mut msg: ClientMsg<'_>,
+        answer: EMsg,
+        echo: Echo,
+    ) -> Result<IncomingMsg, Error> {
+        let job_id = self.source_job_id.fetch_add(1, Ordering::Relaxed);
+        msg.header.jobid_source = Some(job_id);
+        let expected = Expected {
+            emsg: answer,
+            job_id: Some(job_id),
+            echo,
         };
-        parse_incoming(&data)
+        self.exchange(&msg, expected).await
+    }
+
+    async fn exchange(
+        &self,
+        msg: &ClientMsg<'_>,
+        expected: Expected,
+    ) -> Result<IncomingMsg, Error> {
+        let incoming = match self.session.get() {
+            Some(session) => session.exchange(msg, expected).await?,
+            None => {
+                self.link.send(msg).await?;
+                loop {
+                    let incoming = self.recv().await?;
+                    if expected.matches(&incoming, false) {
+                        break incoming;
+                    }
+                    trace!("ignoring {:?} while waiting for an answer", incoming.emsg);
+                }
+            }
+        };
+        self.answered_calls.fetch_add(1, Ordering::Relaxed);
+        if incoming.emsg == EMsg::DEST_JOB_FAILED {
+            return Err(ConnectionError::RequestFailed.into());
+        }
+        Ok(incoming)
+    }
+
+    async fn call_service_method(
+        &self,
+        mut msg: ClientMsg<'_>,
+        method_name: &str,
+    ) -> Result<ServiceResponse, Error> {
+        msg.header.target_job_name = Some(method_name.to_string());
+        let incoming = self
+            .request(msg, EMsg::SERVICE_METHOD_RESPONSE, Echo::AlwaysNamesJob)
+            .await?;
+        check_service_eresult(&incoming)?;
+        Ok(ServiceResponse {
+            body: incoming.body,
+        })
     }
 
     async fn send_hello(&self) -> Result<(), Error> {
@@ -270,7 +434,7 @@ impl ClientInner {
         };
         let body = hello.encode_to_vec();
         let msg = ClientMsg::with_body(EMsg::CLIENT_HELLO, &body);
-        self.send_raw(&msg).await
+        self.send(&msg).await
     }
 }
 
@@ -279,7 +443,18 @@ impl SteamClient<Encrypted> {
     ///
     /// Steam requires a hello message before any service-method call. Calling
     /// `prepare` is the only thing you can do in the `Encrypted` state.
+    ///
+    /// This also starts the background task that reads the connection from
+    /// here on, so calls can run at the same time. It needs the tokio runtime
+    /// this is called on to keep running, and stops when the last clone of
+    /// the client is dropped. A transport that is not
+    /// [live](Transport::is_live) gets no task.
     pub async fn prepare(self) -> Result<SteamClient<Ready>, Error> {
+        if let Some(runtime) = self.inner.link.runtime()? {
+            self.inner
+                .session
+                .get_or_init(|| Session::start(&runtime, Arc::clone(&self.inner.link)));
+        }
         self.inner.send_hello().await?;
         Ok(SteamClient {
             inner: self.inner,
@@ -289,88 +464,52 @@ impl SteamClient<Encrypted> {
 }
 
 impl SteamClient<Ready> {
+    /// Log on with `msg` and start the session.
+    ///
+    /// From then on the client's background task sends the heartbeats Steam
+    /// asks for in the logon response; without them Steam drops an idle
+    /// session. See [`SteamClient::closed`] for how the session ends.
     pub async fn login(
         self,
         msg: ClientMsg<'_>,
     ) -> Result<(SteamClient<LoggedIn>, IncomingMsg), Error> {
-        self.inner.send_raw(&msg).await?;
-
-        // Process messages until we get LogOnResponse
-        loop {
-            let incoming = self.inner.recv_raw().await?;
-            debug!("login: received emsg={:?}", incoming.emsg);
-            match incoming.emsg {
-                EMsg::CLIENT_LOG_ON_RESPONSE => {
-                    let resp = generated::CMsgClientLogonResponse::decode(&*incoming.body)?;
-                    crate::enums::eresult(
-                        resp.eresult
-                            .ok_or(ConnectionError::MissingField("eresult"))?,
-                    )
-                    .map_err(ConnectionError::LogonFailed)?;
-
-                    if let Some(sid) = incoming.header.steamid {
-                        self.inner.steam_id.store(sid, Ordering::Relaxed);
-                    }
-                    if let Some(session_id) = incoming.header.client_sessionid {
-                        self.inner.session_id.store(session_id, Ordering::Relaxed);
-                    }
-
-                    debug!(
-                        "logged in, steamid={}",
-                        self.inner.steam_id.load(Ordering::Relaxed)
-                    );
-
-                    return Ok((
-                        SteamClient {
-                            inner: self.inner,
-                            _state: LoggedIn,
-                        },
-                        incoming,
-                    ));
-                }
-                EMsg::MULTI => {
-                    // Unpack multi and check for logon response inside
-                    let msgs = multi::unpack_multi(&incoming.body)?;
-                    for sub in msgs {
-                        let sub_msg = parse_incoming(&sub)?;
-                        if sub_msg.emsg == EMsg::CLIENT_LOG_ON_RESPONSE {
-                            let resp = generated::CMsgClientLogonResponse::decode(&*sub_msg.body)?;
-                            crate::enums::eresult(
-                                resp.eresult
-                                    .ok_or(ConnectionError::MissingField("eresult"))?,
-                            )
-                            .map_err(ConnectionError::LogonFailed)?;
-
-                            if let Some(sid) = sub_msg.header.steamid {
-                                self.inner.steam_id.store(sid, Ordering::Relaxed);
-                            }
-                            if let Some(session_id) = sub_msg.header.client_sessionid {
-                                self.inner.session_id.store(session_id, Ordering::Relaxed);
-                            }
-
-                            return Ok((
-                                SteamClient {
-                                    inner: self.inner,
-                                    _state: LoggedIn,
-                                },
-                                sub_msg,
-                            ));
-                        }
-                    }
-                }
-                _ => {
-                    trace!("login: ignoring {:?}", incoming.emsg);
-                }
-            }
+        if self.inner.link.is_logged_in() {
+            return Err(ConnectionError::AlreadyLoggedIn.into());
         }
+        let incoming = self
+            .inner
+            .exchange(
+                &msg,
+                Expected {
+                    emsg: EMsg::CLIENT_LOG_ON_RESPONSE,
+                    job_id: None,
+                    echo: Echo::Nothing,
+                },
+            )
+            .await?;
+        generated::CMsgClientLogonResponse::decode_checked(&incoming.body)?;
+        if self.inner.session.get().is_none() {
+            // The session task does this on a live connection.
+            self.inner.link.logged_on(&incoming);
+        }
+
+        Ok((
+            SteamClient {
+                inner: self.inner,
+                _state: LoggedIn,
+            },
+            incoming,
+        ))
     }
 
     pub async fn send_msg(&self, msg: &ClientMsg<'_>) -> Result<(), Error> {
-        self.inner.send_raw(msg).await
+        self.inner.send(msg).await
     }
 
+    /// The next message from Steam that is not the answer to a call. A
+    /// `MULTI` is unpacked: its messages are returned one by one.
     pub async fn recv_msg(&self) -> Result<IncomingMsg, Error> {
-        self.inner.recv_raw().await
+        self.inner.recv().await
     }
 
     pub async fn call_service_method_non_authed(
@@ -378,35 +517,8 @@ impl SteamClient<Ready> {
         method_name: &str,
         body: &[u8],
     ) -> Result<ServiceResponse, Error> {
-        let job_id = self.inner.source_job_id.fetch_add(1, Ordering::Relaxed);
-        let mut msg = ClientMsg::with_body(EMsg::SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED, body);
-        msg.header.target_job_name = Some(method_name.to_string());
-        msg.header.jobid_source = Some(job_id);
-        self.inner.send_raw(&msg).await?;
-
-        loop {
-            let incoming = self.inner.recv_raw().await?;
-            if incoming.emsg == EMsg::SERVICE_METHOD_RESPONSE
-                && incoming.header.jobid_target == Some(job_id)
-            {
-                check_service_eresult(&incoming)?;
-                return Ok(ServiceResponse {
-                    body: incoming.body,
-                });
-            }
-            if incoming.emsg == EMsg::MULTI {
-                let msgs = multi::unpack_multi(&incoming.body)?;
-                for sub in msgs {
-                    let sub_msg = parse_incoming(&sub)?;
-                    if sub_msg.emsg == EMsg::SERVICE_METHOD_RESPONSE
-                        && sub_msg.header.jobid_target == Some(job_id)
-                    {
-                        check_service_eresult(&sub_msg)?;
-                        return Ok(ServiceResponse { body: sub_msg.body });
-                    }
-                }
-            }
-        }
+        let msg = ClientMsg::with_body(EMsg::SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED, body);
+        self.inner.call_service_method(msg, method_name).await
     }
 
     pub async fn get_password_rsa_public_key(
@@ -526,23 +638,54 @@ impl SteamClient<Ready> {
 
 impl SteamClient<LoggedIn> {
     fn make_msg<'a>(&self, emsg: EMsg, body: &'a [u8]) -> ClientMsg<'a> {
-        let mut msg = ClientMsg::with_body(emsg, body);
-        msg.header.steamid = Some(self.inner.steam_id.load(Ordering::Relaxed));
-        msg.header.client_sessionid = Some(self.inner.session_id.load(Ordering::Relaxed));
-        msg
+        self.inner.link.message(emsg, body)
+    }
+
+    /// Wait until the session is over: the connection was lost, Steam
+    /// logged it off, or a call got no answer for 10 seconds in which no
+    /// part of a large message came in either. The session is watched all
+    /// the time, so this also returns for a client that makes no calls.
+    /// Every call on the client fails with [`ConnectionError::SessionEnded`]
+    /// from then on.
+    ///
+    /// Never returns on a transport that is not
+    /// [live](Transport::is_live).
+    pub async fn closed(&self) -> SessionEnd {
+        match self.inner.session.get() {
+            Some(session) => session.ended().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Why the session is over, or `None` while it is up.
+    pub fn session_end(&self) -> Option<SessionEnd> {
+        self.inner.session.get().and_then(Session::end)
+    }
+
+    /// How many calls on this client and its clones Steam has answered,
+    /// with a success or an error. Unchanged across a piece of work that
+    /// failed with [`ConnectionError::SessionEnded`], it means the work got
+    /// nothing from Steam and can be repeated on a new session.
+    pub fn answered_calls(&self) -> u64 {
+        self.inner.answered_calls.load(Ordering::Relaxed)
     }
 
     pub async fn send_msg(&self, msg: &ClientMsg<'_>) -> Result<(), Error> {
-        self.inner.send_raw(msg).await
+        self.inner.send(msg).await
     }
 
+    /// The next message from Steam that is not the answer to a call. A
+    /// `MULTI` is unpacked: its messages are returned one by one. The 256
+    /// newest messages are kept for this until it is called.
     pub async fn recv_msg(&self) -> Result<IncomingMsg, Error> {
-        self.inner.recv_raw().await
+        self.inner.recv().await
     }
 
+    /// Send a heartbeat now. The session sends its own at the interval
+    /// Steam asks for, so nothing needs to call this to stay logged in.
     pub async fn send_heartbeat(&self) -> Result<(), Error> {
         let msg = self.make_msg(EMsg::CLIENT_HEART_BEAT, &[]);
-        self.inner.send_raw(&msg).await
+        self.inner.send(&msg).await
     }
 
     pub async fn call_service_method(
@@ -550,35 +693,8 @@ impl SteamClient<LoggedIn> {
         method_name: &str,
         body: &[u8],
     ) -> Result<ServiceResponse, Error> {
-        let job_id = self.inner.source_job_id.fetch_add(1, Ordering::Relaxed);
-        let mut msg = self.make_msg(EMsg::SERVICE_METHOD_CALL_FROM_CLIENT, body);
-        msg.header.target_job_name = Some(method_name.to_string());
-        msg.header.jobid_source = Some(job_id);
-        self.inner.send_raw(&msg).await?;
-
-        loop {
-            let incoming = self.inner.recv_raw().await?;
-            if incoming.emsg == EMsg::SERVICE_METHOD_RESPONSE
-                && incoming.header.jobid_target == Some(job_id)
-            {
-                check_service_eresult(&incoming)?;
-                return Ok(ServiceResponse {
-                    body: incoming.body,
-                });
-            }
-            if incoming.emsg == EMsg::MULTI {
-                let msgs = multi::unpack_multi(&incoming.body)?;
-                for sub in msgs {
-                    let sub_msg = parse_incoming(&sub)?;
-                    if sub_msg.emsg == EMsg::SERVICE_METHOD_RESPONSE
-                        && sub_msg.header.jobid_target == Some(job_id)
-                    {
-                        check_service_eresult(&sub_msg)?;
-                        return Ok(ServiceResponse { body: sub_msg.body });
-                    }
-                }
-            }
-        }
+        let msg = self.make_msg(EMsg::SERVICE_METHOD_CALL_FROM_CLIENT, body);
+        self.inner.call_service_method(msg, method_name).await
     }
 
     pub async fn pics_get_access_tokens(
@@ -591,41 +707,23 @@ impl SteamClient<LoggedIn> {
         };
         let body = req.encode_to_vec();
         let msg = self.make_msg(EMsg::CLIENT_PICS_ACCESS_TOKEN_REQUEST, &body); // k_EMsgClientPICSAccessTokenRequest
-        self.inner.send_raw(&msg).await?;
-
-        loop {
-            let incoming = self.inner.recv_raw().await?;
-            if incoming.emsg == EMsg::CLIENT_PICS_ACCESS_TOKEN_RESPONSE {
-                // k_EMsgClientPICSAccessTokenResponse
-                let resp = generated::CMsgClientPicsAccessTokenResponse::decode(&*incoming.body)?;
-                return Ok(resp
-                    .app_access_tokens
-                    .iter()
-                    .map(|t| AccessToken {
-                        app_id: AppId(t.appid.unwrap_or(0)), // appid echoed back from our request
-                        token: t.access_token.unwrap_or(0),  // 0 = no token needed (free app)
-                    })
-                    .collect());
-            }
-            if incoming.emsg == EMsg::MULTI {
-                let msgs = multi::unpack_multi(&incoming.body)?;
-                for sub in msgs {
-                    let sub_msg = parse_incoming(&sub)?;
-                    if sub_msg.emsg == EMsg::CLIENT_PICS_ACCESS_TOKEN_RESPONSE {
-                        let resp =
-                            generated::CMsgClientPicsAccessTokenResponse::decode(&*sub_msg.body)?;
-                        return Ok(resp
-                            .app_access_tokens
-                            .iter()
-                            .map(|t| AccessToken {
-                                app_id: AppId(t.appid.unwrap_or(0)), // appid echoed back from our request
-                                token: t.access_token.unwrap_or(0), // 0 = no token needed (free app)
-                            })
-                            .collect());
-                    }
-                }
-            }
-        }
+        let incoming = self
+            .inner
+            .request(
+                msg,
+                EMsg::CLIENT_PICS_ACCESS_TOKEN_RESPONSE,
+                Echo::Apps(app_ids.to_vec()),
+            )
+            .await?;
+        let resp = generated::CMsgClientPicsAccessTokenResponse::decode(&*incoming.body)?;
+        Ok(resp
+            .app_access_tokens
+            .iter()
+            .map(|t| AccessToken {
+                app_id: AppId(t.appid.unwrap_or(0)), // appid echoed back from our request
+                token: t.access_token.unwrap_or(0),  // 0 = no token needed (free app)
+            })
+            .collect())
     }
 
     pub async fn pics_get_product_info(&self, apps: &[AccessToken]) -> Result<Vec<AppInfo>, Error> {
@@ -645,43 +743,24 @@ impl SteamClient<LoggedIn> {
         };
         let body = req.encode_to_vec();
         let msg = self.make_msg(EMsg::CLIENT_PICS_PRODUCT_INFO_REQUEST, &body); // k_EMsgClientPICSProductInfoRequest
-        self.inner.send_raw(&msg).await?;
-
-        loop {
-            let incoming = self.inner.recv_raw().await?;
-            if incoming.emsg == EMsg::CLIENT_PICS_PRODUCT_INFO_RESPONSE {
-                // k_EMsgClientPICSProductInfoResponse
-                let resp = generated::CMsgClientPicsProductInfoResponse::decode(&*incoming.body)?;
-                return Ok(resp
-                    .apps
-                    .iter()
-                    .map(|a| AppInfo {
-                        app_id: a.appid.map(AppId),
-                        change_number: a.change_number,
-                        kv_data: a.buffer.clone(),
-                    })
-                    .collect());
-            }
-            if incoming.emsg == EMsg::MULTI {
-                let msgs = multi::unpack_multi(&incoming.body)?;
-                for sub in msgs {
-                    let sub_msg = parse_incoming(&sub)?;
-                    if sub_msg.emsg == EMsg::CLIENT_PICS_PRODUCT_INFO_RESPONSE {
-                        let resp =
-                            generated::CMsgClientPicsProductInfoResponse::decode(&*sub_msg.body)?;
-                        return Ok(resp
-                            .apps
-                            .iter()
-                            .map(|a| AppInfo {
-                                app_id: a.appid.map(AppId),
-                                change_number: a.change_number,
-                                kv_data: a.buffer.clone(),
-                            })
-                            .collect());
-                    }
-                }
-            }
-        }
+        let incoming = self
+            .inner
+            .request(
+                msg,
+                EMsg::CLIENT_PICS_PRODUCT_INFO_RESPONSE,
+                Echo::Apps(apps.iter().map(|a| a.app_id).collect()),
+            )
+            .await?;
+        let resp = generated::CMsgClientPicsProductInfoResponse::decode(&*incoming.body)?;
+        Ok(resp
+            .apps
+            .into_iter()
+            .map(|a| AppInfo {
+                app_id: a.appid.map(AppId),
+                change_number: a.change_number,
+                kv_data: a.buffer,
+            })
+            .collect())
     }
 
     /// Fetch an app's PICS product info and decode it into a [`KeyValue`]
@@ -752,44 +831,25 @@ impl SteamClient<LoggedIn> {
         };
         let body = req.encode_to_vec();
         let msg = self.make_msg(EMsg::CLIENT_PICS_ACCESS_TOKEN_REQUEST, &body);
-        self.inner.send_raw(&msg).await?;
-
-        loop {
-            let incoming = self.inner.recv_raw().await?;
-            if incoming.emsg == EMsg::CLIENT_PICS_ACCESS_TOKEN_RESPONSE {
-                let resp = generated::CMsgClientPicsAccessTokenResponse::decode(&*incoming.body)?;
-                return Ok(resp
-                    .package_access_tokens
-                    .iter()
-                    .map(|t| {
-                        (
-                            PackageId(t.packageid.unwrap_or(0)),
-                            t.access_token.unwrap_or(0),
-                        )
-                    })
-                    .collect());
-            }
-            if incoming.emsg == EMsg::MULTI {
-                let msgs = multi::unpack_multi(&incoming.body)?;
-                for sub in msgs {
-                    let sub_msg = parse_incoming(&sub)?;
-                    if sub_msg.emsg == EMsg::CLIENT_PICS_ACCESS_TOKEN_RESPONSE {
-                        let resp =
-                            generated::CMsgClientPicsAccessTokenResponse::decode(&*sub_msg.body)?;
-                        return Ok(resp
-                            .package_access_tokens
-                            .iter()
-                            .map(|t| {
-                                (
-                                    PackageId(t.packageid.unwrap_or(0)),
-                                    t.access_token.unwrap_or(0),
-                                )
-                            })
-                            .collect());
-                    }
-                }
-            }
-        }
+        let incoming = self
+            .inner
+            .request(
+                msg,
+                EMsg::CLIENT_PICS_ACCESS_TOKEN_RESPONSE,
+                Echo::Packages(package_ids.to_vec()),
+            )
+            .await?;
+        let resp = generated::CMsgClientPicsAccessTokenResponse::decode(&*incoming.body)?;
+        Ok(resp
+            .package_access_tokens
+            .iter()
+            .map(|t| {
+                (
+                    PackageId(t.packageid.unwrap_or(0)),
+                    t.access_token.unwrap_or(0),
+                )
+            })
+            .collect())
     }
 
     pub async fn pics_get_package_info(
@@ -811,61 +871,29 @@ impl SteamClient<LoggedIn> {
         };
         let body = req.encode_to_vec();
         let msg = self.make_msg(EMsg::CLIENT_PICS_PRODUCT_INFO_REQUEST, &body);
-        self.inner.send_raw(&msg).await?;
-
-        loop {
-            let incoming = self.inner.recv_raw().await?;
-            if incoming.emsg == EMsg::CLIENT_PICS_PRODUCT_INFO_RESPONSE {
-                let resp = generated::CMsgClientPicsProductInfoResponse::decode(&*incoming.body)?;
-                debug!(
-                    "package response: {} packages, unknown: {:?}",
-                    resp.packages.len(),
-                    resp.unknown_packageids
-                );
-                for p in &resp.packages {
-                    debug!(
-                        "  pkg {}: buffer={} bytes",
-                        p.packageid.unwrap_or(0),
-                        p.buffer.as_ref().map(|b| b.len()).unwrap_or(0)
-                    );
-                }
-                return Ok(resp
-                    .packages
-                    .iter()
-                    .map(|p| PackageInfo {
-                        package_id: p.packageid.map(PackageId),
-                        change_number: p.change_number,
-                        kv_data: p.buffer.clone(),
-                    })
-                    .collect());
-            }
-            debug!("pics_get_package_info: got emsg {:?}", incoming.emsg);
-            if incoming.emsg == EMsg::MULTI {
-                let msgs = multi::unpack_multi(&incoming.body)?;
-                for sub in msgs {
-                    let sub_msg = parse_incoming(&sub)?;
-                    debug!("pics_get_package_info multi sub: {:?}", sub_msg.emsg);
-                    if sub_msg.emsg == EMsg::CLIENT_PICS_PRODUCT_INFO_RESPONSE {
-                        let resp =
-                            generated::CMsgClientPicsProductInfoResponse::decode(&*sub_msg.body)?;
-                        debug!(
-                            "package response (multi): {} packages, unknown: {:?}",
-                            resp.packages.len(),
-                            resp.unknown_packageids
-                        );
-                        return Ok(resp
-                            .packages
-                            .iter()
-                            .map(|p| PackageInfo {
-                                package_id: p.packageid.map(PackageId),
-                                change_number: p.change_number,
-                                kv_data: p.buffer.clone(),
-                            })
-                            .collect());
-                    }
-                }
-            }
-        }
+        let incoming = self
+            .inner
+            .request(
+                msg,
+                EMsg::CLIENT_PICS_PRODUCT_INFO_RESPONSE,
+                Echo::Packages(package_ids.to_vec()),
+            )
+            .await?;
+        let resp = generated::CMsgClientPicsProductInfoResponse::decode(&*incoming.body)?;
+        debug!(
+            "package response: {} packages, unknown: {:?}",
+            resp.packages.len(),
+            resp.unknown_packageids
+        );
+        Ok(resp
+            .packages
+            .into_iter()
+            .map(|p| PackageInfo {
+                package_id: p.packageid.map(PackageId),
+                change_number: p.change_number,
+                kv_data: p.buffer,
+            })
+            .collect())
     }
 
     pub async fn get_depot_decryption_key(
@@ -879,23 +907,15 @@ impl SteamClient<LoggedIn> {
         };
         let body = req.encode_to_vec();
         let msg = self.make_msg(EMsg::CLIENT_GET_DEPOT_DECRYPTION_KEY, &body); // k_EMsgClientGetDepotDecryptionKey
-        self.inner.send_raw(&msg).await?;
-
-        loop {
-            let incoming = self.inner.recv_raw().await?;
-            if incoming.emsg == EMsg::CLIENT_GET_DEPOT_DECRYPTION_KEY_RESPONSE {
-                return Self::parse_depot_key_response(&incoming.body);
-            }
-            if incoming.emsg == EMsg::MULTI {
-                let msgs = multi::unpack_multi(&incoming.body)?;
-                for sub in msgs {
-                    let sub_msg = parse_incoming(&sub)?;
-                    if sub_msg.emsg == EMsg::CLIENT_GET_DEPOT_DECRYPTION_KEY_RESPONSE {
-                        return Self::parse_depot_key_response(&sub_msg.body);
-                    }
-                }
-            }
-        }
+        let incoming = self
+            .inner
+            .request(
+                msg,
+                EMsg::CLIENT_GET_DEPOT_DECRYPTION_KEY_RESPONSE,
+                Echo::Depot(depot_id),
+            )
+            .await?;
+        Self::parse_depot_key_response(&incoming.body)
     }
 
     fn parse_depot_key_response(body: &[u8]) -> Result<DepotKey, Error> {
@@ -925,23 +945,15 @@ impl SteamClient<LoggedIn> {
         };
         let body = req.encode_to_vec();
         let msg = self.make_msg(EMsg::CLIENT_CHECK_APP_BETA_PASSWORD, &body);
-        self.inner.send_raw(&msg).await?;
-
-        loop {
-            let incoming = self.inner.recv_raw().await?;
-            if incoming.emsg == EMsg::CLIENT_CHECK_APP_BETA_PASSWORD_RESPONSE {
-                return Self::parse_beta_password_response(app_id, &incoming.body);
-            }
-            if incoming.emsg == EMsg::MULTI {
-                let msgs = multi::unpack_multi(&incoming.body)?;
-                for sub in msgs {
-                    let sub_msg = parse_incoming(&sub)?;
-                    if sub_msg.emsg == EMsg::CLIENT_CHECK_APP_BETA_PASSWORD_RESPONSE {
-                        return Self::parse_beta_password_response(app_id, &sub_msg.body);
-                    }
-                }
-            }
-        }
+        let incoming = self
+            .inner
+            .request(
+                msg,
+                EMsg::CLIENT_CHECK_APP_BETA_PASSWORD_RESPONSE,
+                Echo::Nothing,
+            )
+            .await?;
+        Self::parse_beta_password_response(app_id, &incoming.body)
     }
 
     fn parse_beta_password_response(
@@ -992,27 +1004,11 @@ impl SteamClient<LoggedIn> {
         };
         let body = req.encode_to_vec();
         let msg = self.make_msg(EMsg::CLIENT_PICS_PRIVATE_BETA_REQUEST, &body);
-        self.inner.send_raw(&msg).await?;
-
-        loop {
-            let incoming = self.inner.recv_raw().await?;
-            if incoming.emsg == EMsg::CLIENT_PICS_PRIVATE_BETA_RESPONSE {
-                return Self::parse_private_beta_response(token.app_id, branch, &incoming.body);
-            }
-            if incoming.emsg == EMsg::MULTI {
-                let msgs = multi::unpack_multi(&incoming.body)?;
-                for sub in msgs {
-                    let sub_msg = parse_incoming(&sub)?;
-                    if sub_msg.emsg == EMsg::CLIENT_PICS_PRIVATE_BETA_RESPONSE {
-                        return Self::parse_private_beta_response(
-                            token.app_id,
-                            branch,
-                            &sub_msg.body,
-                        );
-                    }
-                }
-            }
-        }
+        let incoming = self
+            .inner
+            .request(msg, EMsg::CLIENT_PICS_PRIVATE_BETA_RESPONSE, Echo::Nothing)
+            .await?;
+        Self::parse_private_beta_response(token.app_id, branch, &incoming.body)
     }
 
     fn parse_private_beta_response(
@@ -1127,6 +1123,19 @@ impl SteamClient<LoggedIn> {
     }
 }
 
+/// The messages in a packet: those inside a `MULTI`, or the packet itself.
+fn unpack(packet: &[u8]) -> Result<impl Iterator<Item = Result<IncomingMsg, Error>>, Error> {
+    let msg = parse_incoming(packet)?;
+    let (single, inner) = if msg.emsg == EMsg::MULTI {
+        (None, multi::unpack_multi(&msg.body)?)
+    } else {
+        (Some(Ok(msg)), Vec::new())
+    };
+    Ok(single
+        .into_iter()
+        .chain(inner.into_iter().map(|data| parse_incoming(&data))))
+}
+
 fn parse_incoming(data: &[u8]) -> Result<IncomingMsg, Error> {
     let parsed = header::PacketHeader::parse(data)?;
     match parsed {
@@ -1142,7 +1151,11 @@ fn parse_incoming(data: &[u8]) -> Result<IncomingMsg, Error> {
         PacketHeader::Simple { header: h, body } => Ok(IncomingMsg {
             emsg: h.emsg,
             is_protobuf: false,
-            header: generated::CMsgProtoBufHeader::default(),
+            header: generated::CMsgProtoBufHeader {
+                jobid_source: Some(h.source_job_id),
+                jobid_target: Some(h.target_job_id),
+                ..Default::default()
+            },
             body,
         }),
         PacketHeader::Extended { header: h, body } => Ok(IncomingMsg {
@@ -1151,6 +1164,8 @@ fn parse_incoming(data: &[u8]) -> Result<IncomingMsg, Error> {
             header: generated::CMsgProtoBufHeader {
                 steamid: Some(h.steam_id),
                 client_sessionid: Some(h.session_id),
+                jobid_source: Some(h.source_job_id),
+                jobid_target: Some(h.target_job_id),
                 ..Default::default()
             },
             body,

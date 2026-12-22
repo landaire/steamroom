@@ -59,11 +59,40 @@ impl PacketHeader {
         let raw_emsg = RawEMsg(raw);
 
         if raw_emsg.is_protobuf() {
-            parse_protobuf_header(data, raw_emsg)
-        } else {
-            parse_simple_header(data, raw_emsg)
+            return parse_protobuf_header(data, raw_emsg);
+        }
+        match raw_emsg.emsg() {
+            // Sent before the connection has a session to put in the header.
+            EMsg::CHANNEL_ENCRYPT_REQUEST
+            | EMsg::CHANNEL_ENCRYPT_RESPONSE
+            | EMsg::CHANNEL_ENCRYPT_RESULT => parse_simple_header(data, raw_emsg),
+            _ => parse_extended_header(data, raw_emsg),
         }
     }
+}
+
+fn parse_extended_header(data: &[u8], raw_emsg: RawEMsg) -> Result<PacketHeader, ParseError> {
+    // Layout: u32 emsg | u8 header_size | u16 header_version | u64 target_job_id
+    // | u64 source_job_id | u8 header_canary | u64 steam_id | i32 session_id = 36 bytes
+    const LEN: usize = 36;
+    let mut cursor = Cursor::new(data.get(4..LEN).ok_or(ParseError::UnexpectedEof)?);
+    let mut read = || -> std::io::Result<ExtendedClientMsgHdr> {
+        Ok(ExtendedClientMsgHdr {
+            emsg: raw_emsg.emsg(),
+            header_size: cursor.read_u8()?,
+            header_version: cursor.read_u16::<LittleEndian>()?,
+            target_job_id: cursor.read_u64::<LittleEndian>()?,
+            source_job_id: cursor.read_u64::<LittleEndian>()?,
+            header_canary: cursor.read_u8()?,
+            steam_id: cursor.read_u64::<LittleEndian>()?,
+            session_id: cursor.read_i32::<LittleEndian>()?,
+        })
+    };
+
+    Ok(PacketHeader::Extended {
+        header: read().map_err(|_| ParseError::UnexpectedEof)?,
+        body: Bytes::copy_from_slice(&data[LEN..]),
+    })
 }
 
 fn parse_protobuf_header(data: &[u8], raw_emsg: RawEMsg) -> Result<PacketHeader, ParseError> {
