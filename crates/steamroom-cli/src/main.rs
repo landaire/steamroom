@@ -96,7 +96,7 @@ fn main() {
             Ok(daemon_auth) => daemon_auth,
             Err(e) => {
                 eprintln!("Error: {e}");
-                std::process::exit(1);
+                std::process::exit(e.exit_code());
             }
         };
         drop(rt);
@@ -141,13 +141,14 @@ fn build_runtime() -> tokio::runtime::Runtime {
 
 fn report_and_exit(result: Result<(), CliError>, raw_errors: bool) -> ! {
     if let Err(err) = result {
+        let code = err.exit_code();
         if raw_errors {
             let report: rootcause::Report<CliError> = rootcause::report!(err);
             eprintln!("Error: {report:?}");
         } else {
             eprintln!("Error: {err}");
         }
-        std::process::exit(1);
+        std::process::exit(code);
     }
     std::process::exit(0);
 }

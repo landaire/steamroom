@@ -207,19 +207,30 @@ pub fn detach_and_exec_resume(
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
 
-    let child = cmd.spawn().map_err(CliError::Io)?;
+    let mut child = cmd.spawn().map_err(CliError::Io)?;
     let pid = child.id();
+
+    match wait_for_socket(std::time::Duration::from_secs(5), &mut child) {
+        SocketWait::Bound => {}
+        SocketWait::ChildExited(status) => {
+            // The child's status says why, e.g. 77 for a refused login;
+            // relay it so `daemon start` and auto-spawn report the same.
+            eprintln!("steamroom daemon (pid {pid}) exited before binding its socket: {status}");
+            eprintln!("check the log for the failure:");
+            eprintln!("  {}", log_path.display());
+            std::process::exit(relayed_exit_code(status));
+        }
+        SocketWait::TimedOut => {
+            eprintln!("steamroom daemon (pid {pid}) failed to bind socket within 5s");
+            eprintln!("check the log for the failure:");
+            eprintln!("  {}", log_path.display());
+            std::process::exit(1);
+        }
+    }
     // Detach: don't reap the child. On Unix it gets reparented to init
     // when this process exits; on Windows the new process group keeps
     // it alive independently.
     std::mem::forget(child);
-
-    if !wait_for_socket(std::time::Duration::from_secs(5)) {
-        eprintln!("steamroom daemon (pid {pid}) failed to bind socket within 5s");
-        eprintln!("check the log for the failure:");
-        eprintln!("  {}", log_path.display());
-        std::process::exit(1);
-    }
     #[cfg(windows)]
     let manual_kill = format!("taskkill /PID {pid} /F");
     #[cfg(not(windows))]
@@ -232,30 +243,47 @@ pub fn detach_and_exec_resume(
     std::process::exit(0);
 }
 
-/// Poll the daemon socket until `Status` round-trips successfully or
-/// `timeout` elapses. Used by the parent of `detach_and_exec_resume`
-/// to verify the grandchild actually finished `serve_resumed`'s
-/// `bind_listener` step before reporting success.
-fn wait_for_socket(timeout: std::time::Duration) -> bool {
+/// How waiting for the daemon child's socket ended.
+enum SocketWait {
+    Bound,
+    ChildExited(std::process::ExitStatus),
+    TimedOut,
+}
+
+/// The status `daemon start` exits with when its daemon child exited
+/// first: the child's own code, or 1 when a signal ended it.
+fn relayed_exit_code(status: std::process::ExitStatus) -> i32 {
+    // No code means a signal ended the child: a plain failure.
+    status.code().unwrap_or(1)
+}
+
+/// Poll the daemon socket until `Status` round-trips successfully, the
+/// child exits, or `timeout` elapses. Used by the parent of
+/// `detach_and_exec_resume` to verify the grandchild actually finished
+/// `serve_resumed`'s `bind_listener` step before reporting success.
+fn wait_for_socket(timeout: std::time::Duration, child: &mut std::process::Child) -> SocketWait {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
         Ok(rt) => rt,
-        Err(_) => return false,
+        Err(_) => return SocketWait::TimedOut,
     };
     rt.block_on(async move {
         let deadline = std::time::Instant::now() + timeout;
         let mut delay = std::time::Duration::from_millis(50);
         while std::time::Instant::now() < deadline {
             if crate::daemon::ipc::probe_peer().await.is_ok() {
-                return true;
+                return SocketWait::Bound;
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                return SocketWait::ChildExited(status);
             }
             tokio::time::sleep(delay).await;
             // Backoff: 50ms, 100ms, 200ms, then 200ms thereafter.
             delay = (delay * 2).min(std::time::Duration::from_millis(200));
         }
-        false
+        SocketWait::TimedOut
     })
 }
 
@@ -263,6 +291,7 @@ use crate::cli::Cli;
 use crate::commands::shared;
 use crate::daemon::ipc;
 use crate::daemon::server::DaemonAuth;
+use crate::daemon::server::WorkerExit;
 use crate::daemon::server::daemon_login;
 use crate::daemon::server::handle_connection;
 use crate::daemon::server::worker_loop;
@@ -381,8 +410,13 @@ pub async fn serve_resumed(encoded_auth: String, _cli: Cli) -> Result<(), CliErr
     let worker_state = state.clone();
     let worker_client = initial_client;
     let mut worker_task = Some(tokio::spawn(async move {
-        worker_loop(worker_state, worker_client, daemon_auth).await;
+        worker_loop(worker_state, worker_client, daemon_auth).await
     }));
+    // Set when Steam refused the login; the daemon exits with its status.
+    let mut login_refused = None;
+    // Open connections, so their final frames are written before the
+    // process exits.
+    let mut connections: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     // Collector that drains the broadcast channel into per-job replay
     // rings. Exits cleanly when the broadcast sender drops.
@@ -400,7 +434,11 @@ pub async fn serve_resumed(encoded_auth: String, _cli: Cli) -> Result<(), CliErr
             res = join_arm => {
                 // Worker ended -- graceful drain, panic, or abort.
                 match res {
-                    Ok(()) => tracing::info!("worker_loop exited"),
+                    Ok(WorkerExit::Drained) => tracing::info!("worker_loop exited"),
+                    Ok(WorkerExit::LoginRefused(e)) => {
+                        tracing::error!("Steam refused the login, stopping: {e}");
+                        login_refused = Some(e);
+                    }
                     Err(ref e) if e.is_panic() => tracing::error!("worker_loop panicked: {e}"),
                     Err(ref e) => tracing::warn!("worker_loop join error: {e}"),
                 }
@@ -411,7 +449,8 @@ pub async fn serve_resumed(encoded_auth: String, _cli: Cli) -> Result<(), CliErr
             res = ipc::accept(&listener) => match res {
                 Ok(stream) => {
                     let st = state.clone();
-                    tokio::spawn(handle_connection(st, stream));
+                    connections.retain(|c| !c.is_finished());
+                    connections.push(tokio::spawn(handle_connection(st, stream)));
                 }
                 Err(e) => {
                     tracing::warn!("accept failed: {e}");
@@ -432,16 +471,56 @@ pub async fn serve_resumed(encoded_auth: String, _cli: Cli) -> Result<(), CliErr
         h.abort();
         let _ = h.await;
     }
+    // Shutdown is cancelled, so every stream writes its EndOfStream (the
+    // recorded status of a finished job) and returns; a client that stopped
+    // reading must not hold the daemon up.
+    let _ = tokio::time::timeout(
+        CONNECTION_FLUSH_GRACE,
+        futures::future::join_all(connections),
+    )
+    .await;
     // Persist the recent ring so the next daemon launch shows job
     // history across restarts.
     save_recent_history(&state).await;
     remove_pid_file();
-    Ok(())
+    match login_refused {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
+
+/// How long the exiting daemon waits for open connections to write their
+/// final frames.
+const CONNECTION_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn unix_now_lifecycle() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+// `from_raw` takes a wait status on Unix and a plain exit code on Windows.
+#[cfg(all(test, unix))]
+mod relay_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn daemon_start_relays_the_childs_status() {
+        assert_eq!(
+            relayed_exit_code(std::process::ExitStatus::from_raw(77 << 8)),
+            77
+        );
+        assert_eq!(
+            relayed_exit_code(std::process::ExitStatus::from_raw(1 << 8)),
+            1
+        );
+    }
+
+    #[test]
+    fn a_signalled_child_is_a_plain_failure() {
+        // Killed by SIGKILL: no exit code.
+        assert_eq!(relayed_exit_code(std::process::ExitStatus::from_raw(9)), 1);
+    }
 }

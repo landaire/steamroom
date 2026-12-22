@@ -160,7 +160,7 @@ pub async fn attach_loop(
                 Ok(other) => {
                     return Err(CliError::MalformedFrame(format!("unexpected frame: {other:?}")));
                 }
-                Err(CliError::SocketClosed) => return Ok(()),
+                // Without EndOfStream the job's outcome is unknown.
                 Err(e) => return Err(e),
             }
         }
@@ -349,10 +349,42 @@ async fn auto_spawn_daemon() -> Result<(), CliError> {
         .status()
         .await
         .map_err(CliError::Io)?;
-    if !status.success() {
-        return Err(CliError::DaemonError(format!(
-            "auto-spawn `daemon start` exited with status {status}"
-        )));
+    auto_spawn_result(status)
+}
+
+/// The outcome of the auto-spawned `daemon start`: its refused-login
+/// status stays typed, so this command exits with it too.
+fn auto_spawn_result(status: std::process::ExitStatus) -> Result<(), CliError> {
+    if status.success() {
+        return Ok(());
     }
-    Ok(())
+    if status.code() == Some(crate::errors::LOGIN_REFUSED_EXIT) {
+        return Err(CliError::DaemonLoginRefused);
+    }
+    Err(CliError::DaemonError(format!(
+        "auto-spawn `daemon start` exited with status {status}"
+    )))
+}
+
+// `from_raw` takes a wait status on Unix and a plain exit code on Windows.
+#[cfg(all(test, unix))]
+mod auto_spawn_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn refused_login_of_the_spawned_daemon_keeps_its_status() {
+        let err = auto_spawn_result(std::process::ExitStatus::from_raw(77 << 8))
+            .expect_err("status 77 is a failure");
+        assert!(matches!(err, CliError::DaemonLoginRefused));
+        assert_eq!(err.exit_code(), crate::errors::LOGIN_REFUSED_EXIT);
+    }
+
+    #[test]
+    fn other_spawn_failures_exit_with_one() {
+        let err = auto_spawn_result(std::process::ExitStatus::from_raw(1 << 8))
+            .expect_err("status 1 is a failure");
+        assert_eq!(err.exit_code(), 1);
+        assert!(auto_spawn_result(std::process::ExitStatus::from_raw(0)).is_ok());
+    }
 }

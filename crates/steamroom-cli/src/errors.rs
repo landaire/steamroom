@@ -73,6 +73,22 @@ pub enum CliError {
     )]
     InteractiveAuthRequired,
 
+    #[error(
+        "Steam refused the saved refresh token for {account} ({}); log in again with \
+         `steamroom login --username {account} --remember-password`",
+        eresult_message(.result)
+    )]
+    SavedTokenRejected {
+        account: String,
+        result: steamroom::enums::EResultError,
+    },
+
+    #[error(
+        "the daemon could not log in: Steam refused the saved login; log in again with \
+         `steamroom login`"
+    )]
+    DaemonLoginRefused,
+
     #[error("Steam username is required")]
     UsernameRequired,
 
@@ -127,6 +143,27 @@ pub enum CliError {
 
     #[error("daemon returned error: {0}")]
     DaemonError(String),
+}
+
+/// Exit status when the account needs an operator: Steam refused the saved
+/// refresh token, or no usable token exists and nobody can answer a prompt.
+/// Supervisors tell it apart from network and other failures (status 1).
+pub const LOGIN_REFUSED_EXIT: i32 = 77;
+
+impl CliError {
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::SavedTokenRejected { .. }
+            | Self::InteractiveAuthRequired
+            | Self::DaemonLoginRefused => LOGIN_REFUSED_EXIT,
+            _ => 1,
+        }
+    }
+
+    /// True when retrying the same login cannot succeed without an operator.
+    pub fn is_login_refused(&self) -> bool {
+        self.exit_code() == LOGIN_REFUSED_EXIT
+    }
 }
 
 impl From<steamroom::error::ConnectionError> for CliError {
@@ -259,5 +296,35 @@ fn eresult_message(r: &steamroom::enums::EResultError) -> &'static str {
         EResultError::Revoked => "access has been revoked",
         EResultError::NoConnection => "no connection to Steam",
         _ => "unknown error",
+    }
+}
+
+#[cfg(test)]
+mod exit_code_tests {
+    use super::*;
+
+    #[test]
+    fn login_refusals_have_their_own_exit_status() {
+        let rejected = CliError::SavedTokenRejected {
+            account: "acct".into(),
+            result: steamroom::enums::EResultError::Expired,
+        };
+        assert_eq!(rejected.exit_code(), LOGIN_REFUSED_EXIT);
+        assert_eq!(
+            CliError::InteractiveAuthRequired.exit_code(),
+            LOGIN_REFUSED_EXIT
+        );
+    }
+
+    #[test]
+    fn network_and_other_failures_exit_with_one() {
+        let reset = CliError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset",
+        ));
+        assert_eq!(reset.exit_code(), 1);
+        assert!(!reset.is_login_refused());
+        assert_eq!(CliError::NoCdnServers.exit_code(), 1);
+        assert_eq!(CliError::DaemonPersistenceRequired.exit_code(), 1);
     }
 }

@@ -397,6 +397,9 @@ pub async fn connect_and_login(
         // Try the saved refresh token first regardless of `--qr` /
         // password. The flags describe how to RECOVER if the token is
         // missing or stale; a valid token is always the cheap path.
+        // Without a terminal nobody can answer a prompt, so a missing or
+        // refused token ends the login there, and a refused token is kept.
+        let unattended = !is_interactive() && (auth.qr || auth.password.is_none());
         if let Some(token) = load_saved_token(username)? {
             info!("using saved refresh token for {username}");
             let attempt = make_builder()
@@ -405,28 +408,30 @@ pub async fn connect_and_login(
                 .await;
             match attempt {
                 Ok(client) => return Ok(client),
-                Err(LoginError::LogonFailed(
-                    steamroom::enums::EResultError::InvalidPassword
-                    | steamroom::enums::EResultError::AccessDenied
-                    | steamroom::enums::EResultError::Expired,
-                ))
-                | Err(LoginError::InvalidPassword) => {
-                    warn!("saved refresh token rejected; re-authenticating");
+                Err(e) => {
+                    let Some(result) = rejected_token_result(&e) else {
+                        return Err(e.into());
+                    };
+                    warn!("Steam refused the saved refresh token for {username}: {result:?}");
+                    if unattended {
+                        // The token stays for the operator to see which one
+                        // Steam refused; the next login replaces it.
+                        return Err(CliError::SavedTokenRejected {
+                            account: username.clone(),
+                            result,
+                        });
+                    }
                     forget_saved_token(username)?;
                 }
-                Err(e) => return Err(e.into()),
             }
         }
         // No token (or it was rejected). Fall through to the requested
         // interactive flow.
-        if auth.qr {
-            if !is_interactive() {
-                return Err(CliError::InteractiveAuthRequired);
-            }
-            return drive_qr_flow(builder, username, auth.remember_password).await;
-        }
-        if !is_interactive() && auth.password.is_none() {
+        if unattended {
             return Err(CliError::InteractiveAuthRequired);
+        }
+        if auth.qr {
+            return drive_qr_flow(builder, username, auth.remember_password).await;
         }
         return drive_credentials_flow(builder, username, auth).await;
     }
@@ -439,6 +444,21 @@ pub async fn connect_and_login(
 
     // Last resort: anonymous.
     Ok(builder.anonymous().login().await?)
+}
+
+/// The result Steam gave when it refused a saved refresh token; `None` when
+/// the login failed for another reason (network, rate limit).
+fn rejected_token_result(e: &LoginError) -> Option<steamroom::enums::EResultError> {
+    use steamroom::enums::EResultError;
+    match e {
+        LoginError::LogonFailed(
+            result @ (EResultError::InvalidPassword
+            | EResultError::AccessDenied
+            | EResultError::Expired),
+        ) => Some(*result),
+        LoginError::InvalidPassword => Some(EResultError::InvalidPassword),
+        _ => None,
+    }
 }
 
 pub fn tokens_path() -> std::path::PathBuf {
@@ -745,4 +765,40 @@ pub async fn drive_qr_flow(
         save_token(&account_name, &refresh_token)?;
     }
     Ok(client)
+}
+
+#[cfg(test)]
+mod rejected_token_tests {
+    use super::*;
+    use steamroom::enums::EResultError;
+
+    #[test]
+    fn refusals_keep_their_result() {
+        for result in [
+            EResultError::InvalidPassword,
+            EResultError::AccessDenied,
+            EResultError::Expired,
+        ] {
+            assert_eq!(
+                rejected_token_result(&LoginError::LogonFailed(result)),
+                Some(result)
+            );
+        }
+        assert_eq!(
+            rejected_token_result(&LoginError::InvalidPassword),
+            Some(EResultError::InvalidPassword)
+        );
+    }
+
+    #[test]
+    fn other_failures_are_not_refusals() {
+        assert_eq!(
+            rejected_token_result(&LoginError::LogonFailed(EResultError::RateLimitExceeded)),
+            None
+        );
+        assert_eq!(
+            rejected_token_result(&LoginError::LogonFailed(EResultError::ServiceUnavailable)),
+            None
+        );
+    }
 }

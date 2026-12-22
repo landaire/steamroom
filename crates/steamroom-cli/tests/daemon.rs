@@ -204,7 +204,8 @@ async fn cancel_queued_job_acks() {
         cancel: CancellationToken::new(),
         args_summary: "info app=480".into(),
     })
-    .await;
+    .await
+    .expect("a running daemon accepts jobs");
 
     let (mut client, server) = duplex(64 * 1024);
     let server_state = s.clone();
