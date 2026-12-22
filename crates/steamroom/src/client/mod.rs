@@ -1085,13 +1085,13 @@ impl SteamClient<LoggedIn> {
         branch: Option<&str>,
         branch_password_hash: Option<&str>,
     ) -> Result<Option<u64>, Error> {
-        let req = generated::CContentServerDirectoryGetManifestRequestCodeRequest {
-            app_id: Some(app_id.0),
-            depot_id: Some(depot_id.0),
-            manifest_id: Some(manifest_id.0),
-            app_branch: branch.map(|s| s.to_string()),
-            branch_password_hash: branch_password_hash.map(|s| s.to_string()),
-        };
+        let req = manifest_request_code_request(
+            app_id,
+            depot_id,
+            manifest_id,
+            branch,
+            branch_password_hash,
+        );
         let resp = self
             .call_service_method(
                 "ContentServerDirectory.GetManifestRequestCode#1",
@@ -1219,6 +1219,58 @@ fn guard_type_from_proto(confirmation_type: Option<i32>) -> Option<GuardType> {
     // A confirmation entry with no type is meaningless and dropped; a present
     // but unrecognized type is retained as GuardType::Unknown.
     Some(GuardType::from_proto(confirmation_type?))
+}
+
+/// Build a `GetManifestRequestCode` request. The default branch is sent as no
+/// branch at all (and no password), as SteamKit and the Steam client do; a
+/// named beta branch is sent as given, with its password hash.
+fn manifest_request_code_request(
+    app_id: AppId,
+    depot_id: DepotId,
+    manifest_id: ManifestId,
+    branch: Option<&str>,
+    branch_password_hash: Option<&str>,
+) -> generated::CContentServerDirectoryGetManifestRequestCodeRequest {
+    let branch = branch.filter(|b| !b.eq_ignore_ascii_case("public"));
+    generated::CContentServerDirectoryGetManifestRequestCodeRequest {
+        app_id: Some(app_id.0),
+        depot_id: Some(depot_id.0),
+        manifest_id: Some(manifest_id.0),
+        app_branch: branch.map(str::to_string),
+        branch_password_hash: branch.and(branch_password_hash).map(str::to_string),
+    }
+}
+
+#[cfg(test)]
+mod manifest_request_code_tests {
+    use super::*;
+
+    fn req(
+        branch: Option<&str>,
+        hash: Option<&str>,
+    ) -> generated::CContentServerDirectoryGetManifestRequestCodeRequest {
+        manifest_request_code_request(AppId(221100), DepotId(221101), ManifestId(7), branch, hash)
+    }
+
+    #[test]
+    fn public_branch_is_sent_as_no_branch() {
+        for name in ["public", "Public", "PUBLIC"] {
+            let r = req(Some(name), Some("hash"));
+            assert_eq!(r.app_branch, None);
+            assert_eq!(r.branch_password_hash, None);
+        }
+        assert_eq!(req(None, None).app_branch, None);
+    }
+
+    #[test]
+    fn named_branch_and_password_are_kept() {
+        let r = req(Some("experimental"), Some("hash"));
+        assert_eq!(r.app_branch.as_deref(), Some("experimental"));
+        assert_eq!(r.branch_password_hash.as_deref(), Some("hash"));
+        assert_eq!(r.app_id, Some(221100));
+        assert_eq!(r.depot_id, Some(221101));
+        assert_eq!(r.manifest_id, Some(7));
+    }
 }
 
 #[cfg(test)]
