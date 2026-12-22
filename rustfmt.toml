@@ -1,0 +1,3 @@
+# rustfmt defaults, stated here so a personal rustfmt.toml does not apply and
+# local formatting matches CI.
+max_width = 100

@@ -740,9 +740,6 @@ mod tests {
             "#,
         );
 
-        assert_eq!(
-            detect_username(directory.path()).as_deref(),
-            Some("recent")
-        );
+        assert_eq!(detect_username(directory.path()).as_deref(), Some("recent"));
     }
 }

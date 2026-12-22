@@ -262,9 +262,9 @@ fn wait_for_socket(timeout: std::time::Duration) -> bool {
 use crate::cli::Cli;
 use crate::commands::shared;
 use crate::daemon::ipc;
-use crate::daemon::server::handle_connection;
-use crate::daemon::server::daemon_login;
 use crate::daemon::server::DaemonAuth;
+use crate::daemon::server::daemon_login;
+use crate::daemon::server::handle_connection;
 use crate::daemon::server::worker_loop;
 use crate::daemon::tracing_layer::JobIdAttachmentInstaller;
 use crate::daemon::tracing_layer::JobScopedLogLayer;

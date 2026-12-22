@@ -17,8 +17,8 @@ pub async fn run_login(_args: LoginArgs, mut auth: AuthOptions) -> Result<(), Cl
     }
 
     if auth.use_steam_token {
-        let builder = LoginBuilder::new()
-            .device_name(auth.device_name.as_deref().unwrap_or("steamroom"));
+        let builder =
+            LoginBuilder::new().device_name(auth.device_name.as_deref().unwrap_or("steamroom"));
         let (client, account_name) =
             shared::login_with_steam_token(builder, auth.username.as_deref()).await?;
         drop(client);
@@ -42,8 +42,8 @@ pub async fn run_login(_args: LoginArgs, mut auth: AuthOptions) -> Result<(), Cl
         )?;
     }
 
-    let builder = LoginBuilder::new()
-        .device_name(auth.device_name.as_deref().unwrap_or("steamroom"));
+    let builder =
+        LoginBuilder::new().device_name(auth.device_name.as_deref().unwrap_or("steamroom"));
     let client = if auth.qr {
         require_interactive()?;
         shared::drive_qr_flow(builder, &username, auth.remember_password).await?

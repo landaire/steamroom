@@ -90,14 +90,15 @@ fn main() {
         }
         commands::shared::init_interactive(interactive);
         let rt = build_runtime();
-        let daemon_auth =
-            match rt.block_on(async { daemon::lifecycle::launch_daemon_authenticate(&cli).await }) {
-                Ok(daemon_auth) => daemon_auth,
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    std::process::exit(1);
-                }
-            };
+        let daemon_auth = match rt
+            .block_on(async { daemon::lifecycle::launch_daemon_authenticate(&cli).await })
+        {
+            Ok(daemon_auth) => daemon_auth,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        };
         drop(rt);
         match daemon::lifecycle::detach_and_exec_resume(
             &daemon_auth,

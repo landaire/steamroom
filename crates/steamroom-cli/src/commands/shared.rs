@@ -520,8 +520,8 @@ pub async fn login_with_steam_token(
     let username = match username {
         Some(username) => username.to_string(),
         None => {
-            let directory =
-                steamroom_client::steam_creds::steam_dir().ok_or(CliError::SteamTokenUnavailable)?;
+            let directory = steamroom_client::steam_creds::steam_dir()
+                .ok_or(CliError::SteamTokenUnavailable)?;
             steamroom_client::steam_creds::detect_username(&directory)
                 .ok_or(CliError::SteamTokenUnavailable)?
         }
@@ -583,7 +583,11 @@ pub async fn drive_credentials_flow(
         };
 
         let tokens = approved.tokens();
-        let account_name = tokens.account_name.as_deref().unwrap_or(username).to_string();
+        let account_name = tokens
+            .account_name
+            .as_deref()
+            .unwrap_or(username)
+            .to_string();
         let refresh_token = tokens.refresh_token.clone();
         let client = approved.finish().await?;
         if auth.remember_password {
@@ -730,7 +734,11 @@ pub async fn drive_qr_flow(
 
     let approved = flow.wait_for_scan().await?;
     let tokens = approved.tokens();
-    let account_name = tokens.account_name.as_deref().unwrap_or(username).to_string();
+    let account_name = tokens
+        .account_name
+        .as_deref()
+        .unwrap_or(username)
+        .to_string();
     let refresh_token = tokens.refresh_token.clone();
     let client = approved.finish().await?;
     if remember_password {

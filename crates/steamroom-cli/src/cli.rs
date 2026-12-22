@@ -196,10 +196,7 @@ pub struct AuthOptions {
 
 impl AuthOptions {
     pub fn has_explicit_method(&self) -> bool {
-        self.username.is_some()
-            || self.password.is_some()
-            || self.qr
-            || self.use_steam_token
+        self.username.is_some() || self.password.is_some() || self.qr || self.use_steam_token
     }
 }
 
@@ -615,8 +612,7 @@ mod tests {
 
     #[test]
     fn parses_login_with_steam_token() {
-        let cli =
-            Cli::try_parse_from(["steamroom", "login", "--use-steam-token"]).unwrap();
+        let cli = Cli::try_parse_from(["steamroom", "login", "--use-steam-token"]).unwrap();
 
         assert!(matches!(cli.command, Command::Login(_)));
         assert!(cli.auth.use_steam_token);

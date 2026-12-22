@@ -958,7 +958,6 @@ fn job_kind_of(r: &Request) -> JobKind {
     }
 }
 
-
 fn summarize(r: &Request) -> String {
     match r {
         Request::Download { args, .. } => {
